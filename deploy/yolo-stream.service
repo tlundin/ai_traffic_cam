@@ -1,0 +1,16 @@
+[Unit]
+Description=YOLO car detection stream
+After=network-online.target camera-arp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=terje
+WorkingDirectory=/opt/yolo
+EnvironmentFile=/etc/yolo-stream.env
+ExecStart=/opt/yolo/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

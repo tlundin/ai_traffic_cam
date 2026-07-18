@@ -1,0 +1,17 @@
+# Configuration for the car detection stream.
+# rtsp_url can be overridden with the YOLO_RTSP_URL environment variable
+# (used in deployment so credentials stay out of the repo).
+rtsp_url: "rtsp://user:password@192.168.1.26:554/h264Preview_01_main"
+
+model: "yolo11s.pt"        # small model; plenty of headroom on the RTX 4080
+confidence: 0.35
+imgsz: 960                 # inference resolution (main stream is 2560x1920)
+# COCO classes: 1=bicycle, 2=car, 3=motorcycle, 5=bus, 7=truck
+classes: [1, 2, 3, 5, 7]
+
+output_width: 1280         # MJPEG output is downscaled to this width
+jpeg_quality: 80
+output_fps: 20             # max fps sent to each browser client
+
+host: "0.0.0.0"
+port: 8000

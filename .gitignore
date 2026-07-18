@@ -1,0 +1,45 @@
+# Secrets / runtime
+.env
+*.env
+/opt/
+operator_marks.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Models & local caches
+*.pt
+*.onnx
+*.engine
+
+# Debug captures / experiments (keep source only)
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.npy
+*.npz
+tmp_*.json
+today.json
+stripe_proposed.json
+stripe_proposed.jpg
+stripe_proposed_*.jpg
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# Logs
+*.log
+logs/
