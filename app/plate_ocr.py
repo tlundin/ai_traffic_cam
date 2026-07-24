@@ -25,14 +25,15 @@ import numpy as np
 
 log = logging.getLogger("plates")
 
-# Fallback OCR band if no marks ruler is wired (metres along chain).
-PLATE_Y_MIN = 8.0
-PLATE_Y_MAX = 16.0
+# Fallback OCR band if no marks ruler is wired (metres along chain, near P1).
+PLATE_Y_MIN = 0.0
+PLATE_Y_MAX = 3.0
 MIN_OCR_CONF = 0.55
 MIN_DET_CONF = 0.35
 # Stop sampling a track once we have a strong read.
 DONE_OCR_CONF = 0.78
-SUBMIT_INTERVAL_S = 0.45
+# Short interval: the near-P1 band is only a couple of metres wide.
+SUBMIT_INTERVAL_S = 0.1
 KEEP_RECENT = 5
 # Current UK format + common older patterns (letters/digits only).
 _UK_PLATE = re.compile(
@@ -464,11 +465,19 @@ class PlateLog:
     def record(self, hit: PlateHit) -> dict:
         mot_status = None
         mot_expiry = None
+        mot_make = None
+        mot_model = None
+        mot_colour = None
         if self._mot is not None and self._mot.enabled:
             try:
                 result = self._mot.check(hit.plate)
                 mot_status = result.status
                 mot_expiry = result.expiry_date
+                mot_make = result.make
+                mot_model = result.model
+                mot_colour = result.colour
+                if not mot_make and hasattr(self._mot, "make_for"):
+                    mot_make = self._mot.make_for(hit.plate)
             except Exception:
                 log.exception("MOT check after plate read failed")
                 mot_status = "error"
@@ -512,6 +521,9 @@ class PlateLog:
             "mph": round(float(mph), 1) if mph is not None else None,
             "mot_status": mot_status,
             "mot_expiry": mot_expiry,
+            "make": mot_make,
+            "model": mot_model,
+            "colour": mot_colour,
             "snapshot": snapshot,
         }
 
@@ -558,14 +570,19 @@ class PlateLog:
                     break
 
     def note_pass_speed(self, track_id: int, mph: float) -> None:
-        """Final pass speed from vehicle log — always preferred for Last plates."""
+        """Final pass speed from vehicle log — keep the stronger reading."""
         if mph is None:
             return
         try:
             value = round(float(mph), 1)
         except (TypeError, ValueError):
             return
+        if value <= 0:
+            return
         with self._lock:
+            prev = self._latest_mph.get(track_id)
+            if prev is not None and prev > value:
+                value = prev
             self._latest_mph[track_id] = value
             for e in self._recent:
                 if e.get("track_id") == track_id:
@@ -700,6 +717,180 @@ class PlateLog:
         day = day or datetime.now().astimezone().strftime("%Y%m%d")
         matches = sorted(self._dir.glob(f"veh_{day}_*_id{track_id}.jpg"))
         return matches[-1].name if matches else None
+
+    def best_for_track(self, track_id: int) -> dict | None:
+        """Best in-memory plate entry for a track (highest OCR conf)."""
+        best = None
+        with self._lock:
+            for e in self._recent:
+                if e.get("track_id") != track_id:
+                    continue
+                if best is None or float(e.get("ocr_conf") or 0) >= float(best.get("ocr_conf") or 0):
+                    best = dict(e)
+        return best
+
+    @staticmethod
+    def _entry_unix(e: dict) -> float | None:
+        if e.get("t") is not None:
+            try:
+                return float(e["t"])
+            except (TypeError, ValueError):
+                pass
+        raw = e.get("time")
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(str(raw)).timestamp()
+        except ValueError:
+            return None
+
+    def for_pass(
+        self,
+        track_id: int,
+        t_first: float,
+        t_last: float,
+        margin_s: float = 20.0,
+    ) -> dict | None:
+        """Plate hit for this track whose time falls inside the vehicle pass."""
+        lo = float(t_first) - float(margin_s)
+        hi = float(t_last) + float(margin_s)
+        best: dict | None = None
+        best_conf = -1.0
+
+        def consider(e: dict) -> None:
+            nonlocal best, best_conf
+            if e.get("track_id") is None or int(e["track_id"]) != int(track_id):
+                return
+            t = self._entry_unix(e)
+            if t is None or t < lo or t > hi:
+                return
+            conf = float(e.get("ocr_conf") or 0.0)
+            if conf >= best_conf:
+                best_conf = conf
+                best = dict(e)
+
+        with self._lock:
+            for e in self._recent:
+                consider(e)
+        if best is not None:
+            return best
+
+        day = datetime.fromtimestamp(float(t_first)).astimezone().strftime("%Y%m%d")
+        path = self._dir / f"plates-{day}.jsonl"
+        if not path.exists():
+            return None
+        try:
+            with path.open() as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        consider(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            log.exception("failed reading plates for pass lookup")
+        return best
+
+    def day_entries_by_track(self, date_raw: str) -> dict[int, list[dict]]:
+        """Map track_id → plate entries for YYYYMMDD (one file read)."""
+        if len(date_raw) != 8 or not date_raw.isdigit():
+            return {}
+        path = self._dir / f"plates-{date_raw}.jsonl"
+        if not path.exists():
+            return {}
+        by_track: dict[int, list[dict]] = {}
+        try:
+            with path.open() as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        e = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    tid = e.get("track_id")
+                    if tid is None:
+                        continue
+                    by_track.setdefault(int(tid), []).append(e)
+        except OSError:
+            log.exception("failed reading plates for %s", date_raw)
+        return by_track
+
+    def day_best_by_track(self, date_raw: str) -> dict[int, dict]:
+        """Map track_id → best plate entry for YYYYMMDD."""
+        by_track = self.day_entries_by_track(date_raw)
+        best: dict[int, dict] = {}
+        for tid, entries in by_track.items():
+            pick = None
+            pick_conf = -1.0
+            for e in entries:
+                conf = float(e.get("ocr_conf") or 0.0)
+                if conf >= pick_conf:
+                    pick_conf = conf
+                    pick = e
+            if pick is not None:
+                best[tid] = pick
+        return best
+
+    def best_for_pass(
+        self,
+        entries_by_track: dict[int, list[dict]],
+        track_id: int,
+        t_first: float,
+        t_last: float,
+        margin_s: float = 20.0,
+    ) -> dict | None:
+        """Pick best plate for a pass from a preloaded day index."""
+        entries = entries_by_track.get(int(track_id)) or []
+        if not entries:
+            return None
+        lo = float(t_first) - float(margin_s)
+        hi = float(t_last) + float(margin_s)
+        best: dict | None = None
+        best_conf = -1.0
+        for e in entries:
+            t = self._entry_unix(e)
+            if t is None or t < lo or t > hi:
+                continue
+            conf = float(e.get("ocr_conf") or 0.0)
+            if conf >= best_conf:
+                best_conf = conf
+                best = e
+        return best
+
+    def search_plate(self, raw: str, limit: int = 100) -> list[dict]:
+        """All OCR plate reads for a registration, newest first."""
+        plate = normalize_plate(raw)
+        if not plate:
+            return []
+        hits: list[dict] = []
+        for path in sorted(self._dir.glob("plates-*.jsonl"), reverse=True):
+            day = path.stem.removeprefix("plates-")
+            if len(day) != 8 or not day.isdigit():
+                continue
+            try:
+                with path.open() as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            e = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if normalize_plate(str(e.get("plate") or "")) != plate:
+                            continue
+                        row = dict(e)
+                        row["kind"] = "plate"
+                        row["date"] = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+                        hits.append(row)
+            except OSError:
+                log.exception("failed searching plates in %s", path)
+        hits.sort(key=lambda e: e.get("time") or "", reverse=True)
+        return hits[:limit]
 
     def recent(self, limit: int | None = None) -> list[dict]:
         with self._lock:

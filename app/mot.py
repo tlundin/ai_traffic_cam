@@ -42,6 +42,18 @@ class MotResult:
     expiry_date: str | None = None
     test_result: str | None = None
     detail: str | None = None
+    make: str | None = None
+    model: str | None = None
+    colour: str | None = None
+
+
+def _norm_make(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return text.upper()
 
 
 class MotClient:
@@ -146,6 +158,9 @@ def classify_vehicle(data: dict[str, Any], today: date | None = None) -> MotResu
     """Decide MOT validity from a DVSA vehicle payload (no plate kept)."""
     today = today or date.today()
     tests = data.get("motTests") or []
+    make = _norm_make(data.get("make"))
+    model = _norm_make(data.get("model"))
+    colour = _norm_make(data.get("primaryColour") or data.get("colour"))
 
     def _parse_day(raw: Any) -> date | None:
         if not raw:
@@ -163,14 +178,26 @@ def classify_vehicle(data: dict[str, Any], today: date | None = None) -> MotResu
                 status="valid",
                 expiry_date=due.isoformat(),
                 detail="first_mot_not_due",
+                make=make,
+                model=model,
+                colour=colour,
             )
         if due is not None:
             return MotResult(
                 status="not_valid",
                 expiry_date=due.isoformat(),
                 detail="first_mot_overdue",
+                make=make,
+                model=model,
+                colour=colour,
             )
-        return MotResult(status="not_valid", detail="no_mot_tests")
+        return MotResult(
+            status="not_valid",
+            detail="no_mot_tests",
+            make=make,
+            model=model,
+            colour=colour,
+        )
 
     latest = tests[0]
     test_result = str(latest.get("testResult") or "")
@@ -181,6 +208,9 @@ def classify_vehicle(data: dict[str, Any], today: date | None = None) -> MotResu
             status="valid",
             expiry_date=expiry_date.isoformat(),
             test_result=test_result,
+            make=make,
+            model=model,
+            colour=colour,
         )
 
     return MotResult(
@@ -188,6 +218,9 @@ def classify_vehicle(data: dict[str, Any], today: date | None = None) -> MotResu
         expiry_date=expiry_date.isoformat() if expiry_date else None,
         test_result=test_result or None,
         detail="expired_or_failed",
+        make=make,
+        model=model,
+        colour=colour,
     )
 
 
@@ -202,6 +235,8 @@ class MotChecker:
         self._day: str | None = None
         self._seen: set[str] = set()
         self._counts = self._empty_counts()
+        self._makes: dict[str, str] = {}
+        self._makes_loaded = False
 
     @staticmethod
     def _empty_counts() -> dict[str, int]:
@@ -277,7 +312,12 @@ class MotChecker:
             if plate in self._seen:
                 self._counts["skipped_duplicate"] += 1
                 self._persist()
-                return MotResult(status="skipped", detail="duplicate_today")
+                self._load_makes()
+                return MotResult(
+                    status="skipped",
+                    detail="duplicate_today",
+                    make=self._makes.get(plate),
+                )
             # Reserve the slot before the network call so concurrent OCR hits
             # on the same plate do not double-count.
             self._seen.add(plate)
@@ -300,5 +340,46 @@ class MotChecker:
                 # Transient failure — allow a later retry for this plate.
                 self._seen.discard(plate)
             self._persist()
+            if result.make:
+                self._makes[plate] = result.make
+                self._persist_makes()
 
         return result
+
+    def make_for(self, registration: str) -> str | None:
+        plate = normalize_plate(registration)
+        if not plate:
+            return None
+        with self._lock:
+            self._load_makes()
+            return self._makes.get(plate)
+
+    def _makes_path(self) -> Path:
+        return self._dir / "plate-makes.json"
+
+    def _load_makes(self) -> None:
+        if self._makes_loaded:
+            return
+        self._makes_loaded = True
+        path = self._makes_path()
+        if not path.exists():
+            self._makes = {}
+            return
+        try:
+            data = json.loads(path.read_text())
+            if isinstance(data, dict):
+                self._makes = {
+                    normalize_plate(k): _norm_make(v)
+                    for k, v in data.items()
+                    if _norm_make(v)
+                }
+            else:
+                self._makes = {}
+        except (OSError, ValueError, TypeError):
+            self._makes = {}
+
+    def _persist_makes(self) -> None:
+        path = self._makes_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._makes, sort_keys=True) + "\n")
+        tmp.replace(path)

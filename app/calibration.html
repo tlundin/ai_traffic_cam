@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Calibration lines</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #101214; color: #e6e6e6;
+         font-family: system-ui, sans-serif; height: 100vh;
+         display: flex; flex-direction: column; overflow: hidden; }
+  header { padding: 10px 16px; border-bottom: 1px solid #222;
+           display: flex; justify-content: space-between; align-items: center;
+           gap: 12px; flex-wrap: wrap; flex-shrink: 0; }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  nav { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  nav a { color: #9aa4ad; text-decoration: none; font-size: 12px; }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+             padding: 8px 16px; border-bottom: 1px solid #222; flex-shrink: 0;
+             background: #141618; }
+  button {
+    appearance: none; border: 1px solid #2a2d30; background: #1c1f22;
+    color: #e6e6e6; border-radius: 6px; padding: 6px 11px; font-size: 12px;
+    cursor: pointer; }
+  button:hover { border-color: #4a5056; }
+  button:disabled { opacity: .4; cursor: default; }
+  button.active { background: #2a3a28; border-color: #4a8a50; color: #9fef9f; }
+  button.primary { background: #2a4060; border-color: #4a70a0; }
+  button.danger { background: #3a2020; border-color: #704040; }
+  #status { font-size: 12px; color: #9aa4ad; margin-left: auto; }
+  .main { flex: 1; display: flex; min-height: 0; }
+  .stage-wrap { flex: 1; min-width: 0; position: relative; background: #0a0b0c;
+                overflow: hidden; cursor: crosshair; touch-action: none; }
+  .stage-wrap.erase { cursor: cell; }
+  .stage-wrap.panning { cursor: grabbing; }
+  .stage-wrap.dragging-point { cursor: grabbing; }
+  .stage-wrap.near-handle { cursor: grab; }
+  canvas { display: block; width: 100%; height: 100%; }
+  .side { width: 300px; flex-shrink: 0; border-left: 1px solid #222;
+          padding: 14px 16px; overflow-y: auto; background: #141618; }
+  .side h2 { font-size: 12px; color: #9aa4ad; text-transform: uppercase;
+             letter-spacing: .04em; margin: 0 0 10px; font-weight: 500; }
+  .hint { font-size: 12px; color: #9aa4ad; line-height: 1.45; margin: 0 0 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 16px; }
+  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid #222; }
+  th { color: #9aa4ad; font-size: 11px; font-weight: 500; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums;
+           font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+            margin-right: 6px; vertical-align: middle; }
+  .empty { color: #9aa4ad; font-size: 12px; }
+  input.meters {
+    width: 72px; background: #0f1113; border: 1px solid #2a2d30; color: #e6e6e6;
+    border-radius: 4px; padding: 4px 6px; font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    font-family: ui-monospace, Menlo, Consolas, monospace; text-align: right;
+  }
+  input.meters:focus { outline: none; border-color: #4a70a0; }
+  td.at { color: #9aa4ad; font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Calibration lines</h1>
+  <nav>
+    <a href="/">live</a>
+    <a href="/over-50">over 50</a>
+    <a href="/logs">vehicle logs</a>
+  </nav>
+</header>
+<div class="toolbar">
+  <button type="button" id="btnRefresh">Refresh image</button>
+  <button type="button" id="btnZoomIn">Zoom +</button>
+  <button type="button" id="btnZoomOut">Zoom −</button>
+  <button type="button" id="btnFit">Fit</button>
+  <button type="button" id="btnUndo">Undo</button>
+  <button type="button" id="btnErase">Erase</button>
+  <button type="button" id="btnClear" class="danger">Clear</button>
+  <button type="button" id="btnSave" class="primary">Save</button>
+  <span id="status">Loading…</span>
+</div>
+<div class="main">
+  <div class="stage-wrap" id="stage">
+    <canvas id="cv"></canvas>
+  </div>
+  <aside class="side">
+    <h2>Cross-road lines</h2>
+    <p class="hint">Draw 4 lines across the road (P1 near → P4 far). Two clicks per line
+      (left edge, then right edge). Drag any endpoint to fine-tune. P1 = 0&nbsp;m; enter metres
+      for each hop. Scroll to zoom; Space/middle-click drag to pan.</p>
+    <div id="linesBox"><div class="empty">No lines yet.</div></div>
+    <h2>Segments</h2>
+    <div id="distBox"><div class="empty">Need at least 2 lines.</div></div>
+  </aside>
+</div>
+<script>
+const FULL_W = 2560, FULL_H = 1920;
+const MAX_LINES = 4;
+const COLORS = ['#ffa500', '#3cdc78', '#00b4ff', '#c850ff'];
+
+const stage = document.getElementById('stage');
+const canvas = document.getElementById('cv');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const btnErase = document.getElementById('btnErase');
+
+let img = null;
+let lines = [];          // {label, a:{x,y}, b:{x,y}, segment_m}
+let pending = null;      // first endpoint while drawing a line
+let eraseMode = false;
+let scale = 1;
+let offsetX = 0, offsetY = 0;
+let dragging = false;           // canvas pan
+let endpointDrag = null;        // {line, which:'a'|'b'}
+let dragStart = null;
+let spaceDown = false;
+let dirty = false;
+let hoverHandle = null;
+
+function setStatus(t) { statusEl.textContent = t; }
+function authFetch(url, opts = {}) {
+  return fetch(url, Object.assign({credentials: 'same-origin'}, opts));
+}
+
+function resizeCanvas() {
+  const r = stage.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.floor(r.width * dpr));
+  canvas.height = Math.max(1, Math.floor(r.height * dpr));
+  canvas.style.width = r.width + 'px';
+  canvas.style.height = r.height + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+
+function fitToView() {
+  if (!img) return;
+  const r = stage.getBoundingClientRect();
+  const pad = 12;
+  const sx = (r.width - pad * 2) / img.width;
+  const sy = (r.height - pad * 2) / img.height;
+  scale = Math.min(sx, sy);
+  offsetX = (r.width - img.width * scale) / 2;
+  offsetY = (r.height - img.height * scale) / 2;
+  draw();
+}
+
+function screenToImage(sx, sy) {
+  return { x: (sx - offsetX) / scale, y: (sy - offsetY) / scale };
+}
+
+function clampPoint(x, y) {
+  return {
+    x: Math.max(0, Math.min(FULL_W - 1, Math.round(x))),
+    y: Math.max(0, Math.min(FULL_H - 1, Math.round(y))),
+  };
+}
+
+function toStore(im) {
+  if (img && img.width === FULL_W && img.height === FULL_H) {
+    return clampPoint(im.x, im.y);
+  }
+  return clampPoint(im.x * (FULL_W / img.width), im.y * (FULL_H / img.height));
+}
+
+function cumulativeM(i) {
+  let s = 0;
+  for (let j = 1; j <= i; j++) {
+    const v = Number(lines[j].segment_m);
+    s += Number.isFinite(v) ? v : 0;
+  }
+  return s;
+}
+
+function fmtM(v) {
+  if (!Number.isFinite(v)) return '—';
+  return String(Math.round(v * 1000) / 1000);
+}
+
+function draw() {
+  const r = stage.getBoundingClientRect();
+  ctx.clearRect(0, 0, r.width, r.height);
+  ctx.fillStyle = '#0a0b0c';
+  ctx.fillRect(0, 0, r.width, r.height);
+  if (!img) return;
+
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
+  ctx.scale(scale, scale);
+  ctx.imageSmoothingEnabled = scale < 2;
+  ctx.drawImage(img, 0, 0);
+
+  lines.forEach((ln, i) => {
+    const color = COLORS[i % COLORS.length];
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(2, 3 / scale);
+    ctx.beginPath();
+    ctx.moveTo(ln.a.x, ln.a.y);
+    ctx.lineTo(ln.b.x, ln.b.y);
+    ctx.stroke();
+    const mx = (ln.a.x + ln.b.x) / 2, my = (ln.a.y + ln.b.y) / 2;
+    ctx.fillStyle = color;
+    ctx.font = `bold ${Math.max(12, 16 / scale)}px system-ui,sans-serif`;
+    ctx.fillText(ln.label || ('P' + (i + 1)), mx + 6, my - 6);
+    const rDot = Math.max(5, 8 / scale);
+    for (const p of [ln.a, ln.b]) {
+      const isHot = hoverHandle
+        && hoverHandle.line === i
+        && ((hoverHandle.which === 'a' && p === ln.a)
+            || (hoverHandle.which === 'b' && p === ln.b));
+      const isDrag = endpointDrag
+        && endpointDrag.line === i
+        && ((endpointDrag.which === 'a' && p === ln.a)
+            || (endpointDrag.which === 'b' && p === ln.b));
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, isHot || isDrag ? rDot * 1.35 : rDot, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = Math.max(1.5, 2 / scale);
+      ctx.stroke();
+    }
+  });
+
+  if (pending) {
+    ctx.beginPath();
+    ctx.arc(pending.x, pending.y, Math.max(5, 8 / scale), 0, Math.PI * 2);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+  }
+  ctx.restore();
+  renderSide();
+}
+
+function renderSide() {
+  const box = document.getElementById('linesBox');
+  const dbox = document.getElementById('distBox');
+  if (!lines.length) {
+    box.innerHTML = '<div class="empty">No lines yet — click two points for P1.</div>';
+  } else {
+    box.innerHTML =
+      '<table><thead><tr><th>#</th><th>At</th></tr></thead><tbody>' +
+      lines.map((ln, i) =>
+        '<tr><td><span class="swatch" style="background:' + COLORS[i] + '"></span>' +
+        (ln.label || ('P' + (i + 1))) +
+        '</td><td class="num at">' + fmtM(cumulativeM(i)) + ' m</td></tr>'
+      ).join('') + '</tbody></table>' +
+      (pending ? '<p class="hint">Click the other end of ' +
+        ('P' + (lines.length + 1)) + '…</p>' : '');
+  }
+  if (lines.length < 2) {
+    dbox.innerHTML = '<div class="empty">Need at least 2 lines to set segment metres.</div>';
+  } else {
+    let rows = '';
+    for (let i = 0; i < lines.length - 1; i++) {
+      const next = i + 1;
+      const val = lines[next].segment_m;
+      const shown = (val === '' || val == null || Number.isNaN(Number(val))) ? '' : String(val);
+      rows +=
+        '<tr><td>' + (lines[i].label || ('P'+(i+1))) + ' → ' +
+        (lines[next].label || ('P'+(next+1))) +
+        '</td><td class="num"><input class="meters" type="number" min="0" step="0.1" ' +
+        'data-seg="' + next + '" value="' + shown + '"> m</td></tr>';
+    }
+    dbox.innerHTML =
+      '<table><thead><tr><th>Segment</th><th>Metres</th></tr></thead><tbody>' +
+      rows + '</tbody></table>';
+    dbox.querySelectorAll('input.meters').forEach(inp => {
+      inp.addEventListener('change', () => {
+        const i = Number(inp.getAttribute('data-seg'));
+        const v = parseFloat(String(inp.value).replace(',', '.'));
+        if (!Number.isFinite(v) || v < 0) {
+          inp.value = lines[i].segment_m != null ? String(lines[i].segment_m) : '';
+          return;
+        }
+        lines[i].segment_m = Math.round(v * 1000) / 1000;
+        inp.value = String(lines[i].segment_m);
+        dirty = true;
+        renderSide();
+        setStatus('Segment metres set');
+      });
+      inp.addEventListener('input', () => {
+        const i = Number(inp.getAttribute('data-seg'));
+        const v = parseFloat(String(inp.value).replace(',', '.'));
+        if (!Number.isFinite(v) || v < 0) return;
+        lines[i].segment_m = v;
+        dirty = true;
+      });
+    });
+  }
+  document.getElementById('btnUndo').disabled = !lines.length && !pending;
+  document.getElementById('btnClear').disabled = !lines.length && !pending;
+}
+
+function localPos(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+function hitLineIndex(ix, iy, maxDist) {
+  let best = -1, bestD = maxDist;
+  for (let i = 0; i < lines.length; i++) {
+    const a = lines[i].a, b = lines[i].b;
+    const abx = b.x - a.x, aby = b.y - a.y;
+    const len2 = abx * abx + aby * aby;
+    if (len2 < 1) continue;
+    let t = ((ix - a.x) * abx + (iy - a.y) * aby) / len2;
+    t = Math.max(0, Math.min(1, t));
+    const fx = a.x + t * abx, fy = a.y + t * aby;
+    const d = Math.hypot(ix - fx, iy - fy);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  return best;
+}
+
+function hitEndpoint(ix, iy, maxDist) {
+  let best = null, bestD = maxDist;
+  for (let i = 0; i < lines.length; i++) {
+    for (const which of ['a', 'b']) {
+      const p = lines[i][which];
+      const d = Math.hypot(p.x - ix, p.y - iy);
+      if (d < bestD) {
+        bestD = d;
+        best = { line: i, which, dist: d };
+      }
+    }
+  }
+  return best;
+}
+
+function handleRadius() {
+  return Math.max(14, 18 / scale);
+}
+
+function updateHoverCursor(store) {
+  if (eraseMode || dragging || endpointDrag || pending) {
+    stage.classList.remove('near-handle');
+    hoverHandle = null;
+    return;
+  }
+  const hit = store ? hitEndpoint(store.x, store.y, handleRadius()) : null;
+  hoverHandle = hit;
+  stage.classList.toggle('near-handle', !!hit);
+}
+
+stage.addEventListener('pointerdown', e => {
+  if (e.button === 1 || e.button === 2 || spaceDown || e.altKey) {
+    dragging = true;
+    endpointDrag = null;
+    stage.classList.add('panning');
+    stage.classList.remove('near-handle', 'dragging-point');
+    dragStart = { x: e.clientX, y: e.clientY, ox: offsetX, oy: offsetY };
+    stage.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    return;
+  }
+  if (e.button !== 0 || !img) return;
+  const p = localPos(e);
+  const im = screenToImage(p.x, p.y);
+  if (im.x < 0 || im.y < 0 || im.x >= img.width || im.y >= img.height) return;
+  const store = toStore(im);
+
+  if (eraseMode) {
+    const hit = hitLineIndex(store.x, store.y, 28 / scale);
+    if (hit >= 0) {
+      lines.splice(hit, 1);
+      lines.forEach((ln, i) => {
+        ln.label = 'P' + (i + 1);
+        if (i === 0) ln.segment_m = 0;
+      });
+      pending = null;
+      dirty = true;
+      draw();
+      setStatus('Removed line · ' + lines.length + '/' + MAX_LINES);
+    }
+    return;
+  }
+
+  // Prefer dragging an existing endpoint over placing a new one.
+  const ep = hitEndpoint(store.x, store.y, handleRadius());
+  if (ep && !pending) {
+    endpointDrag = { line: ep.line, which: ep.which };
+    pending = null;
+    stage.classList.add('dragging-point');
+    stage.classList.remove('near-handle');
+    stage.setPointerCapture(e.pointerId);
+    setStatus('Dragging ' + (lines[ep.line].label || ('P' + (ep.line + 1))) +
+      ' ' + ep.which.toUpperCase());
+    e.preventDefault();
+    draw();
+    return;
+  }
+
+  if (lines.length >= MAX_LINES && !pending) {
+    setStatus('Already have ' + MAX_LINES + ' lines — drag an endpoint to adjust');
+    return;
+  }
+
+  if (!pending) {
+    pending = store;
+    draw();
+    setStatus('P' + (lines.length + 1) + ' started — click the other roadside');
+    return;
+  }
+
+  lines.push({
+    label: 'P' + (lines.length + 1),
+    a: pending,
+    b: store,
+    segment_m: lines.length === 0 ? 0 : null,
+  });
+  pending = null;
+  dirty = true;
+  draw();
+  setStatus('Placed ' + lines[lines.length - 1].label + ' · ' + lines.length + '/' + MAX_LINES +
+    ' — drag endpoints to fine-tune');
+});
+
+stage.addEventListener('pointermove', e => {
+  const p = localPos(e);
+  const im = screenToImage(p.x, p.y);
+  const store = (img && im.x >= 0 && im.y >= 0 && im.x < img.width && im.y < img.height)
+    ? toStore(im) : null;
+
+  if (endpointDrag) {
+    if (!store) return;
+    lines[endpointDrag.line][endpointDrag.which] = store;
+    dirty = true;
+    draw();
+    return;
+  }
+  if (dragging && dragStart) {
+    offsetX = dragStart.ox + (e.clientX - dragStart.x);
+    offsetY = dragStart.oy + (e.clientY - dragStart.y);
+    draw();
+    return;
+  }
+  const prevHover = hoverHandle;
+  updateHoverCursor(store);
+  if (prevHover !== hoverHandle) draw();
+});
+
+stage.addEventListener('pointerup', e => {
+  if (endpointDrag) {
+    const label = lines[endpointDrag.line].label || ('P' + (endpointDrag.line + 1));
+    endpointDrag = null;
+    stage.classList.remove('dragging-point');
+    try { stage.releasePointerCapture(e.pointerId); } catch (_) {}
+    setStatus('Moved ' + label + ' — Save when done');
+    draw();
+    return;
+  }
+  if (dragging) {
+    dragging = false;
+    dragStart = null;
+    stage.classList.remove('panning');
+    try { stage.releasePointerCapture(e.pointerId); } catch (_) {}
+  }
+});
+
+stage.addEventListener('pointercancel', () => {
+  endpointDrag = null;
+  dragging = false;
+  dragStart = null;
+  stage.classList.remove('panning', 'dragging-point');
+});
+stage.addEventListener('contextmenu', e => e.preventDefault());
+stage.addEventListener('wheel', e => {
+  if (!img) return;
+  e.preventDefault();
+  const p = localPos(e);
+  const before = screenToImage(p.x, p.y);
+  const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+  scale = Math.max(0.05, Math.min(20, scale * factor));
+  offsetX = p.x - before.x * scale;
+  offsetY = p.y - before.y * scale;
+  draw();
+}, { passive: false });
+
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space') { spaceDown = true; e.preventDefault(); }
+  if (e.key === 'e' || e.key === 'E') toggleErase();
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space') spaceDown = false;
+});
+
+function toggleErase() {
+  eraseMode = !eraseMode;
+  pending = null;
+  btnErase.classList.toggle('active', eraseMode);
+  stage.classList.toggle('erase', eraseMode);
+  setStatus(eraseMode ? 'Erase mode — click a line' : 'Place mode');
+  draw();
+}
+
+document.getElementById('btnErase').onclick = toggleErase;
+document.getElementById('btnZoomIn').onclick = () => {
+  const r = stage.getBoundingClientRect();
+  const cx = r.width / 2, cy = r.height / 2;
+  const before = screenToImage(cx, cy);
+  scale = Math.min(20, scale * 1.25);
+  offsetX = cx - before.x * scale;
+  offsetY = cy - before.y * scale;
+  draw();
+};
+document.getElementById('btnZoomOut').onclick = () => {
+  const r = stage.getBoundingClientRect();
+  const cx = r.width / 2, cy = r.height / 2;
+  const before = screenToImage(cx, cy);
+  scale = Math.max(0.05, scale / 1.25);
+  offsetX = cx - before.x * scale;
+  offsetY = cy - before.y * scale;
+  draw();
+};
+document.getElementById('btnFit').onclick = fitToView;
+document.getElementById('btnUndo').onclick = () => {
+  if (pending) { pending = null; draw(); setStatus('Cancelled endpoint'); return; }
+  if (!lines.length) return;
+  lines.pop();
+  dirty = true;
+  draw();
+  setStatus('Undo · ' + lines.length + '/' + MAX_LINES);
+};
+document.getElementById('btnClear').onclick = () => {
+  if (!lines.length && !pending) return;
+  if (!confirm('Clear all lines?')) return;
+  lines = [];
+  pending = null;
+  dirty = true;
+  draw();
+  setStatus('Cleared');
+};
+document.getElementById('btnRefresh').onclick = () => loadSnapshot(true);
+document.getElementById('btnSave').onclick = saveMarks;
+
+async function loadSnapshot(force) {
+  setStatus('Loading snapshot…');
+  const url = '/api/calibration/snapshot' + (force ? ('?t=' + Date.now()) : '');
+  const r = await authFetch(url);
+  if (!r.ok) throw new Error('snapshot HTTP ' + r.status);
+  const blob = await r.blob();
+  img = await createImageBitmap(blob);
+  setStatus('Snapshot ' + img.width + '×' + img.height);
+  fitToView();
+}
+
+async function loadMarks() {
+  const r = await authFetch('/api/calibration/marks');
+  if (!r.ok) throw new Error('marks HTTP ' + r.status);
+  const data = await r.json();
+  let raw = data.lines || [];
+  // Ignore legacy point marks — operator should redraw as lines.
+  lines = raw.slice(0, MAX_LINES).map((ln, i) => ({
+    label: ln.label || ('P' + (i + 1)),
+    a: { x: Math.round(Number(ln.a[0])), y: Math.round(Number(ln.a[1])) },
+    b: { x: Math.round(Number(ln.b[0])), y: Math.round(Number(ln.b[1])) },
+    segment_m: i === 0 ? 0 : (ln.segment_m != null ? Number(ln.segment_m) : null),
+  }));
+  dirty = false;
+  draw();
+}
+
+async function saveMarks() {
+  if (lines.length < 2) {
+    setStatus('Need at least 2 lines before saving');
+    return;
+  }
+  for (let i = 1; i < lines.length; i++) {
+    const v = Number(lines[i].segment_m);
+    if (!Number.isFinite(v) || v < 0) {
+      setStatus('Set metres for every segment before saving');
+      return;
+    }
+  }
+  setStatus('Saving…');
+  let cum = 0;
+  const body = {
+    frame_size: [FULL_W, FULL_H],
+    lines: lines.map((ln, i) => {
+      const segment_m = i === 0 ? 0 : Math.round(Number(ln.segment_m) * 1000) / 1000;
+      cum += segment_m;
+      return {
+        label: ln.label || ('P' + (i + 1)),
+        a: [ln.a.x, ln.a.y],
+        b: [ln.b.x, ln.b.y],
+        segment_m,
+        meters: Math.round(cum * 1000) / 1000,
+      };
+    }),
+  };
+  const r = await authFetch('/api/calibration/marks', {
+    method: 'PUT',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    setStatus('Save failed: ' + await r.text());
+    return;
+  }
+  dirty = false;
+  setStatus('Saved — speed uses cross-road lines (no lateral gate)');
+  draw();
+}
+
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+Promise.all([loadSnapshot(false), loadMarks()])
+  .then(() => setStatus(lines.length
+    ? ('Loaded ' + lines.length + ' line(s)')
+    : 'Ready — click two points for each cross-road line'))
+  .catch(e => setStatus('Failed: ' + e));
+</script>
+</body>
+</html>

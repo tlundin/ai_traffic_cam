@@ -1,10 +1,11 @@
 """FastAPI app serving the annotated live stream.
 
 Endpoints:
-    /        minimal viewer page
-    /video   MJPEG stream of the annotated feed
-    /health  JSON stats (fps, detections, stream state)
-    /logs    daily vehicle log overview
+    /               public daily traffic summary
+    /trends         all-time traffic trends (public)
+    /video          MJPEG stream of the annotated feed
+    /health         JSON stats (fps, detections, stream state)
+    /logs           daily vehicle log overview
     /logs/{YYYY-MM-DD}  vehicles for one day
 """
 
@@ -16,6 +17,7 @@ import secrets
 import threading
 import time
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -60,9 +62,14 @@ class Pipeline(threading.Thread):
             )
             if speed.ready:
                 log.info("P1–P4 marks speed enabled (%s)", marks_path)
+                if getattr(speed._ruler, "_legacy_points", False):
+                    log.warning(
+                        "operator_marks.json still uses point marks — "
+                        "re-calibrate as cross-road lines at /calibration"
+                    )
             else:
                 log.warning(
-                    "operator_marks.json present but needs ≥2 points with metres (%s)",
+                    "operator_marks.json present but needs ≥2 cross-road lines with metres (%s)",
                     marks_path,
                 )
         else:
@@ -87,12 +94,22 @@ class Pipeline(threading.Thread):
         def _plate_band():
             if self.speed is not None and self.speed.ready:
                 return self.speed.plate_band
-            return (8.0, 16.0)
+            return (0.0, 3.0)
 
         def _snap_y():
             if self.speed is not None and self.speed.ready:
                 return self.speed.snapshot_target_y
-            return 11.0
+            return 0.0
+
+        def _zone_bounds():
+            if self.speed is not None and self.speed.ready:
+                return self.speed.zone_bounds
+            return None
+
+        def _near_band():
+            if self.speed is not None and self.speed.ready:
+                return self.speed.near_speed_band
+            return None
 
         def _on_vehicle_done(summary: dict):
             mph = summary.get("speed_mph_best")
@@ -101,10 +118,16 @@ class Pipeline(threading.Thread):
             if mph is not None and summary.get("track_id") is not None:
                 self.platelog.note_pass_speed(int(summary["track_id"]), float(mph))
 
+        def _plate_lookup(track_id: int, t_first: float, t_last: float):
+            return self.platelog.for_pass(int(track_id), float(t_first), float(t_last))
+
         self.vehlog = VehicleLog(
             log_dir,
             snapshot_target_fn=_snap_y,
+            zone_bounds_fn=_zone_bounds,
+            near_band_fn=_near_band,
             on_finalize=_on_vehicle_done,
+            plate_lookup_fn=_plate_lookup,
         )
         self.plates = PlateOcrService(
             on_hit=self.platelog.record,
@@ -196,12 +219,718 @@ def _shutdown() -> None:
     pipeline.plates.stop()
 
 
-INDEX_HTML = """<!doctype html>
+PUBLIC_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Car detection - live</title>
+<title>Traffic summary</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #101214; color: #e6e6e6;
+         font-family: system-ui, sans-serif; min-height: 100vh; }
+  header { padding: 16px 22px; border-bottom: 1px solid #222;
+           display: flex; justify-content: space-between; align-items: baseline;
+           gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  header nav { display: flex; gap: 14px; align-items: baseline; }
+  header nav a { color: #9aa4ad; font-size: 13px; text-decoration: none; }
+  header nav a:hover { color: #e6e6e6; }
+  #updated { font-size: 12px; color: #9aa4ad; font-variant-numeric: tabular-nums; }
+  main { max-width: 920px; margin: 0 auto; padding: 22px 20px 40px; }
+  .sub { font-size: 13px; color: #9aa4ad; margin: 0 0 18px; }
+  .big { font-size: 48px; font-weight: 700; font-variant-numeric: tabular-nums;
+         line-height: 1; margin: 0 0 6px; }
+  .hero-stats { display: flex; flex-wrap: wrap; gap: 18px 28px; align-items: flex-end;
+                margin: 0 0 22px; }
+  .hero-stat .big { margin: 0 0 4px; }
+  .hero-stat .caption { font-size: 13px; color: #9aa4ad; }
+  .hero-stat.warn .big { color: #f0a050; }
+  .peak { background: #181a1c; border: 1px solid #2a2d30; border-radius: 8px;
+          padding: 14px 16px; margin: 0 0 22px; }
+  .peak .label { font-size: 11px; color: #9aa4ad; text-transform: uppercase;
+                 letter-spacing: .04em; margin-bottom: 6px; }
+  .peak .val { font-size: 20px; font-weight: 600; }
+  .peak .val span { color: #9aa4ad; font-weight: 500; font-size: 15px; }
+  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px;
+          margin-bottom: 22px; }
+  @media (min-width: 640px) {
+    .grid { grid-template-columns: repeat(4, 1fr); }
+  }
+  .card { background: #181a1c; border: 1px solid #2a2d30; border-radius: 8px;
+          padding: 12px 14px; }
+  .card .label { font-size: 11px; color: #9aa4ad; text-transform: uppercase;
+                 letter-spacing: .04em; margin-bottom: 6px; }
+  .card .val { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .card.warn .val { color: #f0a050; }
+  .card.hot .val { color: #f07070; }
+  section { margin-bottom: 26px; }
+  section h2 { font-size: 12px; color: #9aa4ad; text-transform: uppercase;
+               letter-spacing: .04em; margin: 0 0 10px; font-weight: 500; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #222; }
+  th { color: #9aa4ad; font-size: 11px; font-weight: 500; text-transform: uppercase; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.peak-row td { background: #1a1e22; }
+  .muted { color: #9aa4ad; }
+  .note { font-size: 12px; color: #6b737a; margin-top: 28px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Traffic summary</h1>
+  <nav>
+    <a href="/trends">All-time trends</a>
+    <div id="updated">updating&hellip;</div>
+  </nav>
+</header>
+<main>
+  <div class="sub" id="dayLabel">&mdash;</div>
+  <div class="hero-stats">
+    <div class="hero-stat">
+      <div class="big" id="total">—</div>
+      <div class="caption">vehicles today</div>
+    </div>
+    <div class="hero-stat warn">
+      <div class="big" id="pctSpeed">—</div>
+      <div class="caption">speeding (&gt;35 mph)</div>
+    </div>
+    <div class="hero-stat">
+      <div class="big" id="avgSpeed">—</div>
+      <div class="caption">average speed</div>
+    </div>
+  </div>
+
+  <div class="peak" id="peakBox">
+    <div class="label">Peak hour so far</div>
+    <div class="val" id="peak">—</div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="label">Up to 35 mph</div><div class="val" id="s35">—</div></div>
+    <div class="card warn"><div class="label">Over 35 mph</div><div class="val" id="o35">—</div></div>
+    <div class="card warn"><div class="label">Over 40 mph</div><div class="val" id="o40">—</div></div>
+    <div class="card hot"><div class="label">Over 50 mph</div><div class="val" id="o50">—</div></div>
+  </div>
+
+  <section>
+    <h2>Traffic by hour</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Hour</th>
+          <th class="num">Total</th>
+          <th class="num">&le;35</th>
+          <th class="num">&gt;35</th>
+          <th class="num">&gt;40</th>
+          <th class="num">&gt;50</th>
+        </tr>
+      </thead>
+      <tbody id="hours">
+        <tr><td colspan="6" class="muted">Loading&hellip;</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Top makes (by avg speed)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Make</th>
+          <th class="num">n</th>
+          <th class="num">Avg</th>
+          <th class="num">Fastest</th>
+        </tr>
+      </thead>
+      <tbody id="makes">
+        <tr><td colspan="5" class="muted">Loading&hellip;</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Direction</h2>
+    <table><tbody id="dirs"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Vehicle type</h2>
+    <table><tbody id="types"></tbody></table>
+  </section>
+
+  <p class="note">Counts only. Individual vehicles are not shown on this page.</p>
+</main>
+<script>
+function fillTable(el, counts) {
+  const keys = Object.keys(counts || {}).sort((a, b) => counts[b] - counts[a]);
+  if (!keys.length) {
+    el.innerHTML = '<tr><td class="muted">—</td><td class="num">0</td></tr>';
+    return;
+  }
+  el.innerHTML = keys.map(k =>
+    `<tr><td>${k}</td><td class="num">${counts[k]}</td></tr>`
+  ).join('');
+}
+
+function renderHours(hours, peakHour) {
+  const el = document.getElementById('hours');
+  if (!hours || !hours.length) {
+    el.innerHTML = '<tr><td colspan="6" class="muted">No traffic yet today.</td></tr>';
+    return;
+  }
+  el.innerHTML = hours.map(h => {
+    const peak = peakHour != null && h.hour === peakHour ? ' peak-row' : '';
+    return `<tr class="${peak}">
+      <td>${h.label}</td>
+      <td class="num">${h.total}</td>
+      <td class="num">${h.up_to_35}</td>
+      <td class="num">${h.over_35}</td>
+      <td class="num">${h.over_40}</td>
+      <td class="num">${h.over_50}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderMakes(items) {
+  const el = document.getElementById('makes');
+  if (!items || !items.length) {
+    el.innerHTML = '<tr><td colspan="5" class="muted">No makes yet today.</td></tr>';
+    return;
+  }
+  el.innerHTML = items.map((m, i) => {
+    const avg = m.avg_mph != null ? Number(m.avg_mph).toFixed(1) : '—';
+    const mx = m.max_mph != null ? Number(m.max_mph).toFixed(1) : '—';
+    return `<tr>
+      <td class="muted">${i + 1}</td>
+      <td>${m.make || '—'}</td>
+      <td class="num">${m.n ?? '—'}</td>
+      <td class="num">${avg}</td>
+      <td class="num">${mx}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/api/stats/public');
+    const d = await r.json();
+    document.getElementById('dayLabel').textContent =
+      `${d.date} · ${d.with_speed} with speed · ${d.no_speed} no speed`;
+    document.getElementById('total').textContent = d.total;
+    document.getElementById('pctSpeed').textContent =
+      d.pct_speeding != null ? Number(d.pct_speeding).toFixed(1) + '%' : '—';
+    document.getElementById('avgSpeed').textContent =
+      d.avg_mph != null ? Number(d.avg_mph).toFixed(1) + ' mph' : '—';
+    document.getElementById('s35').textContent = d.speed.up_to_35;
+    document.getElementById('o35').textContent = d.speed.over_35;
+    document.getElementById('o40').textContent = d.speed.over_40;
+    document.getElementById('o50').textContent = d.speed.over_50;
+    const peak = d.peak_hour;
+    document.getElementById('peak').innerHTML = peak
+      ? `${peak.label} <span>· ${peak.total} vehicles</span>`
+      : '—';
+    fillTable(document.getElementById('dirs'), d.direction);
+    fillTable(document.getElementById('types'), d.by_class);
+    renderHours(d.hours, peak ? peak.hour : null);
+    renderMakes(d.top_makes);
+    const u = (d.updated || '').replace('T', ' ').replace(/[+\\-]\\d\\d:\\d\\d$/, '');
+    document.getElementById('updated').textContent = u ? `Updated ${u}` : '';
+  } catch (e) {
+    document.getElementById('updated').textContent = 'update failed';
+  }
+  setTimeout(poll, 5000);
+}
+poll();
+</script>
+</body>
+</html>"""
+
+
+TRENDS_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic trends</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #101214; color: #e6e6e6;
+         font-family: system-ui, sans-serif; min-height: 100vh; }
+  header { padding: 16px 22px; border-bottom: 1px solid #222;
+           display: flex; justify-content: space-between; align-items: baseline;
+           gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  header nav { display: flex; gap: 14px; align-items: baseline; }
+  header nav a { color: #9aa4ad; font-size: 13px; text-decoration: none; }
+  header nav a:hover { color: #e6e6e6; }
+  #updated { font-size: 12px; color: #9aa4ad; font-variant-numeric: tabular-nums; }
+  main { max-width: 980px; margin: 0 auto; padding: 22px 20px 48px; }
+  .sub { font-size: 13px; color: #9aa4ad; margin: 0 0 18px; }
+  .hero-stats { display: flex; flex-wrap: wrap; gap: 18px 28px; align-items: flex-end;
+                margin: 0 0 22px; }
+  .hero-stat .big { font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums;
+                    line-height: 1; margin: 0 0 4px; }
+  .hero-stat .caption { font-size: 13px; color: #9aa4ad; }
+  .hero-stat.warn .big { color: #f0a050; }
+  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px;
+          margin-bottom: 22px; }
+  @media (min-width: 720px) {
+    .grid { grid-template-columns: repeat(4, 1fr); }
+    .grid-2 { grid-template-columns: 1fr 1fr; }
+  }
+  .grid-2 { display: grid; gap: 10px; margin-bottom: 22px; }
+  .card { background: #181a1c; border: 1px solid #2a2d30; border-radius: 8px;
+          padding: 12px 14px; }
+  .card .label { font-size: 11px; color: #9aa4ad; text-transform: uppercase;
+                 letter-spacing: .04em; margin-bottom: 6px; }
+  .card .val { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .card.warn .val { color: #f0a050; }
+  .card.hot .val { color: #f07070; }
+  .card .hint { font-size: 12px; color: #6b737a; margin-top: 4px; }
+  section { margin-bottom: 28px; }
+  section h2 { font-size: 12px; color: #9aa4ad; text-transform: uppercase;
+               letter-spacing: .04em; margin: 0 0 10px; font-weight: 500; }
+  .chart-wrap { background: #181a1c; border: 1px solid #2a2d30; border-radius: 8px;
+                padding: 14px 12px 8px; position: relative; }
+  .chart-wrap.tall { height: 260px; }
+  .chart-wrap.med { height: 220px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #222; }
+  th { color: #9aa4ad; font-size: 11px; font-weight: 500; text-transform: uppercase; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .muted { color: #9aa4ad; }
+  .note { font-size: 12px; color: #6b737a; margin-top: 8px; line-height: 1.5; }
+  .heat { display: grid; grid-template-columns: 36px repeat(24, 1fr); gap: 2px;
+          font-size: 10px; color: #9aa4ad; }
+  .heat .corner, .heat .hlab, .heat .dlab { display: flex; align-items: center;
+                                            justify-content: center; }
+  .heat .cell { aspect-ratio: 1; border-radius: 2px; min-height: 12px; }
+  .records { display: grid; gap: 10px; }
+  @media (min-width: 640px) { .records { grid-template-columns: 1fr 1fr; } }
+  .rec .val { font-size: 16px; font-weight: 600; }
+  .rec .meta { font-size: 13px; color: #9aa4ad; margin-top: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Traffic trends</h1>
+  <nav>
+    <a href="/">Today</a>
+    <div id="updated">loading&hellip;</div>
+  </nav>
+</header>
+<main>
+  <div class="sub" id="rangeLabel">&mdash;</div>
+  <div class="hero-stats">
+    <div class="hero-stat">
+      <div class="big" id="total">—</div>
+      <div class="caption">vehicles recorded</div>
+    </div>
+    <div class="hero-stat">
+      <div class="big" id="avgDay">—</div>
+      <div class="caption">avg per day</div>
+    </div>
+    <div class="hero-stat warn">
+      <div class="big" id="pctSpeed">—</div>
+      <div class="caption">speeding (&gt;35 mph)</div>
+    </div>
+    <div class="hero-stat">
+      <div class="big" id="avgSpeed">—</div>
+      <div class="caption">average speed</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="label">Median speed</div><div class="val" id="medSpeed">—</div></div>
+    <div class="card"><div class="label">85th percentile</div><div class="val" id="p85">—</div>
+      <div class="hint">standard traffic-engineering measure</div></div>
+    <div class="card warn"><div class="label">Over 40 mph</div><div class="val" id="o40">—</div></div>
+    <div class="card hot"><div class="label">Over 50 mph</div><div class="val" id="o50">—</div></div>
+  </div>
+
+  <section>
+    <h2>Daily volume</h2>
+    <div class="chart-wrap tall"><canvas id="volChart"></canvas></div>
+    <p class="note">Bars are vehicles per day. Line is a 7-day rolling average.
+      Faded bars are thin days (&lt;6 hours with traffic) — often camera downtime.</p>
+  </section>
+
+  <section>
+    <h2>Speeding trend</h2>
+    <div class="chart-wrap tall"><canvas id="speedTrendChart"></canvas></div>
+    <p class="note">Daily % of measured vehicles over 35 mph, with over-40 and over-50 counts.</p>
+  </section>
+
+  <section>
+    <h2>When is it busy?</h2>
+    <div class="chart-wrap" style="padding-bottom:14px">
+      <div class="heat" id="heatmap"></div>
+    </div>
+    <p class="note">Average vehicles per hour by day of week. Darker = busier.</p>
+  </section>
+
+  <div class="grid-2">
+    <section>
+      <h2>Average day profile</h2>
+      <div class="chart-wrap med"><canvas id="profileChart"></canvas></div>
+    </section>
+    <section>
+      <h2>Day of week</h2>
+      <div class="chart-wrap med"><canvas id="dowChart"></canvas></div>
+    </section>
+  </div>
+
+  <section>
+    <h2>Speed distribution</h2>
+    <div class="chart-wrap tall"><canvas id="histChart"></canvas></div>
+    <p class="note">All measured passes in 5 mph bins. Markers at 35 / 40 / 50 mph.</p>
+  </section>
+
+  <div class="grid-2">
+    <section>
+      <h2>Vehicle type</h2>
+      <div class="chart-wrap med"><canvas id="classChart"></canvas></div>
+    </section>
+    <section>
+      <h2>Direction</h2>
+      <div class="chart-wrap med"><canvas id="dirChart"></canvas></div>
+    </section>
+  </div>
+
+  <div class="grid-2">
+    <section>
+      <h2>Most seen makes</h2>
+      <table>
+        <thead><tr><th>#</th><th>Make</th><th class="num">n</th><th class="num">Avg</th></tr></thead>
+        <tbody id="makesSeen"><tr><td colspan="4" class="muted">Loading&hellip;</td></tr></tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Fastest makes <span class="muted">(min 10 passes)</span></h2>
+      <table>
+        <thead><tr><th>#</th><th>Make</th><th class="num">n</th><th class="num">Avg</th><th class="num">Max</th></tr></thead>
+        <tbody id="makesFast"><tr><td colspan="5" class="muted">Loading&hellip;</td></tr></tbody>
+      </table>
+    </section>
+  </div>
+
+  <section>
+    <h2>Records</h2>
+    <div class="records" id="records"></div>
+  </section>
+
+  <p class="note">Counts only. Individual vehicles and plates are not shown on this page.</p>
+</main>
+<script>
+const CHART_DEFAULTS = {
+  color: '#e6e6e6',
+  borderColor: '#2a2d30',
+  font: { family: 'system-ui, sans-serif', size: 11 },
+};
+Chart.defaults.color = '#9aa4ad';
+Chart.defaults.borderColor = '#2a2d30';
+Chart.defaults.font.family = 'system-ui, sans-serif';
+Chart.defaults.font.size = 11;
+
+const charts = {};
+
+function destroyChart(id) {
+  if (charts[id]) { charts[id].destroy(); delete charts[id]; }
+}
+
+function mph(v) { return v != null ? Number(v).toFixed(1) + ' mph' : '—'; }
+function pct(v) { return v != null ? Number(v).toFixed(1) + '%' : '—'; }
+function num(v) { return v != null ? Number(v).toLocaleString() : '—'; }
+
+function renderMakes(el, items, withMax) {
+  if (!items || !items.length) {
+    el.innerHTML = `<tr><td colspan="${withMax ? 5 : 4}" class="muted">No make data yet.</td></tr>`;
+    return;
+  }
+  el.innerHTML = items.map((m, i) => {
+    const avg = m.avg_mph != null ? Number(m.avg_mph).toFixed(1) : '—';
+    const mx = m.max_mph != null ? Number(m.max_mph).toFixed(1) : '—';
+    return `<tr>
+      <td class="muted">${i + 1}</td>
+      <td>${m.make || '—'}</td>
+      <td class="num">${m.n ?? '—'}</td>
+      <td class="num">${avg}</td>
+      ${withMax ? `<td class="num">${mx}</td>` : ''}
+    </tr>`;
+  }).join('');
+}
+
+function heatColor(v, max) {
+  if (!max || v <= 0) return '#1a1c1e';
+  const t = Math.min(1, v / max);
+  // dark slate → amber
+  const r = Math.round(26 + t * (240 - 26));
+  const g = Math.round(28 + t * (160 - 28));
+  const b = Math.round(30 + t * (80 - 30));
+  return `rgb(${r},${g},${b})`;
+}
+
+function renderHeatmap(data) {
+  const el = document.getElementById('heatmap');
+  if (!data || !data.length) {
+    el.innerHTML = '<div class="muted">No data</div>';
+    return;
+  }
+  const days = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+  let max = 0;
+  for (const row of data) for (const v of row) if (v > max) max = v;
+  let html = '<div class="corner"></div>';
+  for (let h = 0; h < 24; h++) {
+    html += `<div class="hlab">${h % 3 === 0 ? h : ''}</div>`;
+  }
+  for (let d = 0; d < 7; d++) {
+    html += `<div class="dlab">${days[d]}</div>`;
+    for (let h = 0; h < 24; h++) {
+      const v = data[d][h] || 0;
+      const title = `${days[d]} ${String(h).padStart(2,'0')}:00 · avg ${v.toFixed(1)}`;
+      html += `<div class="cell" style="background:${heatColor(v, max)}" title="${title}"></div>`;
+    }
+  }
+  el.innerHTML = html;
+}
+
+function renderRecords(r) {
+  const el = document.getElementById('records');
+  const items = [
+    ['Busiest day', r.busiest_day, x => `${x.date} · ${x.total} vehicles`],
+    ['Quietest day', r.quietest_day, x => `${x.date} · ${x.total} vehicles`],
+    ['Most over-50s', r.most_over_50_day, x => `${x.date} · ${x.count} passes`],
+    ['Busiest hour', r.busiest_hour, x => `${x.date} ${x.label} · ${x.total} vehicles`],
+  ];
+  el.innerHTML = items.map(([label, val, fmt]) => `
+    <div class="card rec">
+      <div class="label">${label}</div>
+      <div class="val">${val ? fmt(val) : '—'}</div>
+    </div>`).join('');
+}
+
+function buildCharts(d) {
+  const labels = (d.daily || []).map(x => x.date);
+  const totals = (d.daily || []).map(x => x.total);
+  const roll7 = (d.daily || []).map(x => x.roll7);
+  const thin = (d.daily || []).map(x => x.thin);
+  const barColors = thin.map(t => t ? 'rgba(120,130,140,0.35)' : 'rgba(120,170,220,0.75)');
+
+  destroyChart('vol');
+  charts.vol = new Chart(document.getElementById('volChart'), {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [
+        { type: 'bar', label: 'Vehicles', data: totals, backgroundColor: barColors,
+          borderWidth: 0, order: 2 },
+        { type: 'line', label: '7-day avg', data: roll7, borderColor: '#f0a050',
+          backgroundColor: 'transparent', pointRadius: 0, borderWidth: 2, tension: 0.25, order: 1 },
+      ],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { labels: { boxWidth: 12 } } },
+      scales: {
+        x: { ticks: { maxTicksLimit: 10, maxRotation: 0 }, grid: { display: false } },
+        y: { beginAtZero: true, grid: { color: '#222' } },
+      },
+    },
+  });
+
+  const pctSp = (d.daily || []).map(x => x.pct_speeding);
+  const o40 = (d.daily || []).map(x => x.over_40);
+  const o50 = (d.daily || []).map(x => x.over_50);
+  destroyChart('spd');
+  charts.spd = new Chart(document.getElementById('speedTrendChart'), {
+    data: {
+      labels,
+      datasets: [
+        { type: 'line', label: '% over 35', data: pctSp, borderColor: '#f0a050',
+          yAxisID: 'y', pointRadius: 0, borderWidth: 2, tension: 0.25 },
+        { type: 'bar', label: 'Over 40', data: o40, backgroundColor: 'rgba(240,160,80,0.35)',
+          yAxisID: 'y1', order: 2 },
+        { type: 'bar', label: 'Over 50', data: o50, backgroundColor: 'rgba(240,112,112,0.55)',
+          yAxisID: 'y1', order: 1 },
+      ],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { labels: { boxWidth: 12 } } },
+      scales: {
+        x: { ticks: { maxTicksLimit: 10, maxRotation: 0 }, grid: { display: false } },
+        y: { position: 'left', beginAtZero: true, title: { display: true, text: '%' },
+             grid: { color: '#222' } },
+        y1: { position: 'right', beginAtZero: true, title: { display: true, text: 'count' },
+              grid: { drawOnChartArea: false } },
+      },
+    },
+  });
+
+  const hours = Array.from({length: 24}, (_, i) => String(i).padStart(2,'0'));
+  const hp = d.hour_profile || { weekday: [], weekend: [] };
+  destroyChart('prof');
+  charts.prof = new Chart(document.getElementById('profileChart'), {
+    type: 'line',
+    data: {
+      labels: hours,
+      datasets: [
+        { label: 'Weekday', data: hp.weekday || [], borderColor: '#78aadc',
+          pointRadius: 0, borderWidth: 2, tension: 0.3 },
+        { label: 'Weekend', data: hp.weekend || [], borderColor: '#f0a050',
+          pointRadius: 0, borderWidth: 2, tension: 0.3 },
+      ],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { labels: { boxWidth: 12 } } },
+      scales: {
+        x: { grid: { display: false } },
+        y: { beginAtZero: true, grid: { color: '#222' }, title: { display: true, text: 'avg vehicles' } },
+      },
+    },
+  });
+
+  const dow = d.dow || [];
+  destroyChart('dow');
+  charts.dow = new Chart(document.getElementById('dowChart'), {
+    type: 'bar',
+    data: {
+      labels: dow.map(x => x.label),
+      datasets: [{
+        label: 'Avg vehicles',
+        data: dow.map(x => x.avg),
+        backgroundColor: dow.map((_, i) => i >= 5 ? 'rgba(240,160,80,0.7)' : 'rgba(120,170,220,0.75)'),
+        borderWidth: 0,
+      }],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { grid: { display: false } },
+        y: { beginAtZero: true, grid: { color: '#222' } },
+      },
+    },
+  });
+
+  const hist = d.speed_hist || [];
+  const histLabels = hist.map(x => x.bin >= 100 ? '100+' : String(x.bin));
+  const histCounts = hist.map(x => x.count);
+  const histColors = hist.map(x => {
+    if (x.bin >= 50) return 'rgba(240,112,112,0.8)';
+    if (x.bin >= 40) return 'rgba(240,160,80,0.75)';
+    if (x.bin >= 35) return 'rgba(220,200,100,0.7)';
+    return 'rgba(120,170,220,0.7)';
+  });
+  destroyChart('hist');
+  charts.hist = new Chart(document.getElementById('histChart'), {
+    type: 'bar',
+    data: {
+      labels: histLabels,
+      datasets: [{ label: 'Passes', data: histCounts, backgroundColor: histColors, borderWidth: 0 }],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: {
+        legend: { display: false },
+        annotation: undefined,
+      },
+      scales: {
+        x: { title: { display: true, text: 'mph (bin start)' }, grid: { display: false } },
+        y: { beginAtZero: true, grid: { color: '#222' } },
+      },
+    },
+  });
+
+  const classes = Object.entries(d.by_class || {});
+  destroyChart('cls');
+  charts.cls = new Chart(document.getElementById('classChart'), {
+    type: 'doughnut',
+    data: {
+      labels: classes.map(x => x[0]),
+      datasets: [{
+        data: classes.map(x => x[1]),
+        backgroundColor: ['#78aadc','#f0a050','#8fd4a0','#c090e0','#e08080','#9aa4ad'],
+        borderWidth: 0,
+      }],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { position: 'right', labels: { boxWidth: 12 } } },
+    },
+  });
+
+  const dirs = Object.entries(d.direction || {});
+  destroyChart('dir');
+  charts.dir = new Chart(document.getElementById('dirChart'), {
+    type: 'doughnut',
+    data: {
+      labels: dirs.map(x => x[0]),
+      datasets: [{
+        data: dirs.map(x => x[1]),
+        backgroundColor: ['#78aadc','#f0a050','#9aa4ad'],
+        borderWidth: 0,
+      }],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { position: 'right', labels: { boxWidth: 12 } } },
+    },
+  });
+}
+
+async function load() {
+  try {
+    const r = await fetch('/api/stats/overall');
+    const d = await r.json();
+    const range = (d.from && d.to)
+      ? `${d.from} → ${d.to} · ${d.days} day${d.days === 1 ? '' : 's'}`
+        + (d.days_solid != null && d.days_solid !== d.days
+           ? ` (${d.days_solid} with full coverage)` : '')
+        + ` · ${d.with_speed} with speed`
+      : 'No data yet';
+    document.getElementById('rangeLabel').textContent = range;
+    document.getElementById('total').textContent = num(d.total);
+    document.getElementById('avgDay').textContent = d.avg_per_day != null ? Number(d.avg_per_day).toFixed(1) : '—';
+    document.getElementById('pctSpeed').textContent = pct(d.pct_speeding);
+    document.getElementById('avgSpeed').textContent = mph(d.avg_mph);
+    document.getElementById('medSpeed').textContent = mph(d.median_mph);
+    document.getElementById('p85').textContent = mph(d.p85_mph);
+    document.getElementById('o40').textContent = num(d.speed && d.speed.over_40);
+    document.getElementById('o50').textContent = num(d.speed && d.speed.over_50);
+
+    renderHeatmap(d.heatmap);
+    renderMakes(document.getElementById('makesSeen'), d.top_makes_seen, false);
+    renderMakes(document.getElementById('makesFast'), d.top_makes, true);
+    renderRecords(d.records || {});
+    buildCharts(d);
+
+    const u = (d.updated || '').replace('T', ' ').replace(/[+\\-]\\d\\d:\\d\\d$/, '');
+    document.getElementById('updated').textContent = u ? `Updated ${u}` : '';
+  } catch (e) {
+    document.getElementById('updated').textContent = 'update failed';
+  }
+}
+load();
+</script>
+</body>
+</html>"""
+
+
+DETAILED_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic — detailed</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -259,9 +988,12 @@ INDEX_HTML = """<!doctype html>
 </head>
 <body>
 <header>
-  <h1>Car detection &mdash; live</h1>
+  <h1>Traffic &mdash; detailed</h1>
   <div style="display:flex;gap:14px;align-items:baseline">
+    <a href="/" style="color:#9aa4ad;text-decoration:none;font-size:12px">summary</a>
+    <a href="/search" style="color:#9aa4ad;text-decoration:none;font-size:12px">search</a>
     <a href="/calibration" style="color:#9aa4ad;text-decoration:none;font-size:12px">calibration</a>
+    <a href="/over-50" style="color:#9aa4ad;text-decoration:none;font-size:12px">over 50 mph</a>
     <a href="/cars-with-issues" style="color:#9aa4ad;text-decoration:none;font-size:12px">Cars with issues</a>
     <a href="/logs" style="color:#9aa4ad;text-decoration:none;font-size:12px">vehicle logs</a>
     <div id="health">connecting&hellip;</div>
@@ -278,13 +1010,13 @@ INDEX_HTML = """<!doctype html>
     <div class="sub" id="dayLabel">&mdash;</div>
     <div class="big" id="total">—</div>
     <section>
-      <h3>Last plates</h3>
+      <h3>Last vehicles</h3>
       <table>
         <thead>
           <tr><th></th><th>Plate</th><th>Car</th><th>mph</th><th>MOT</th><th>When</th></tr>
         </thead>
-        <tbody id="plates">
-          <tr><td colspan="6" class="muted">Waiting for reads&hellip;</td></tr>
+        <tbody id="vehicles">
+          <tr><td colspan="6" class="muted">Waiting for vehicles&hellip;</td></tr>
         </tbody>
       </table>
     </section>
@@ -292,7 +1024,9 @@ INDEX_HTML = """<!doctype html>
       <div class="card"><div class="label">Up to 35 mph</div><div class="val" id="s35">—</div></div>
       <div class="card warn"><div class="label">Over 35 mph</div><div class="val" id="o35">—</div></div>
       <div class="card warn"><div class="label">Over 40 mph</div><div class="val" id="o40">—</div></div>
-      <div class="card hot"><div class="label">Over 50 mph</div><div class="val" id="o50">—</div></div>
+      <a class="card hot" href="/over-50" id="o50card" style="color:inherit;text-decoration:none;display:block">
+        <div class="label">Over 50 mph</div><div class="val" id="o50">—</div>
+      </a>
     </div>
     <section>
       <h3>Direction</h3>
@@ -301,6 +1035,21 @@ INDEX_HTML = """<!doctype html>
     <section>
       <h3>Vehicle type</h3>
       <table><tbody id="types"></tbody></table>
+    </section>
+    <section>
+      <h3>Top makes (by avg speed)</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Make</th><th class="num">n</th>
+            <th class="num">Avg</th><th class="num">Fastest</th><th>Plate</th>
+          </tr>
+        </thead>
+        <tbody id="makes">
+          <tr><td colspan="6" class="muted">Need MOT makes&hellip;</td></tr>
+        </tbody>
+      </table>
+      <div class="sub" style="margin-top:6px">Makes from MOT · min 3 timed passes · ranked by average mph</div>
     </section>
     <section>
       <h3>MOT (lookups today)</h3>
@@ -335,10 +1084,10 @@ function fillTable(el, counts) {
   ).join('');
 }
 
-function renderPlates(items) {
-  const el = document.getElementById('plates');
+function renderVehicles(items) {
+  const el = document.getElementById('vehicles');
   if (!items || !items.length) {
-    el.innerHTML = '<tr><td colspan="6" class="muted">Waiting for reads…</td></tr>';
+    el.innerHTML = '<tr><td colspan="6" class="muted">Waiting for vehicles…</td></tr>';
     return;
   }
   el.innerHTML = items.slice(0, 5).map(p => {
@@ -348,15 +1097,21 @@ function renderPlates(items) {
     else if (mot === 'not_valid' || mot === 'not_found') motCls = 'mot-bad';
     const spd = p.mph != null && p.mph !== '' ? Number(p.mph).toFixed(1) : '—';
     const isIssue = mot === 'not_valid' || mot === 'not_found';
+    const snap = p.snapshot || '';
+    const snapHref = snap
+      ? (snap.startsWith('veh_')
+          ? '/vehicles/snapshot/' + encodeURIComponent(snap)
+          : '/plates/snapshot/' + encodeURIComponent(snap))
+      : '';
     let thumb = '<td class="muted">—</td>';
-    if (p.snapshot) {
-      const href = '/plates/snapshot/' + encodeURIComponent(p.snapshot);
-      thumb = `<td><a class="plate-snap" href="${href}" target="_blank" rel="noopener" title="Open snapshot">` +
-        `<img class="plate-thumb" src="${href}" alt="${p.plate || p.cls || 'vehicle'}"></a></td>`;
+    if (snapHref) {
+      thumb = `<td><a class="plate-snap" href="${snapHref}" target="_blank" rel="noopener" title="Open snapshot">` +
+        `<img class="plate-thumb" src="${snapHref}" alt="${p.plate || p.cls || 'vehicle'}"></a></td>`;
     }
-    const plateCell = (p.snapshot && isIssue)
-      ? `<a class="plate plate-snap" href="/plates/snapshot/${encodeURIComponent(p.snapshot)}" target="_blank" rel="noopener">${p.plate || '—'}</a>`
-      : `<span class="plate">${p.plate || '—'}</span>`;
+    const plateLabel = p.plate || '—';
+    const plateCell = (snapHref && isIssue && p.plate)
+      ? `<a class="plate plate-snap" href="${snapHref}" target="_blank" rel="noopener">${plateLabel}</a>`
+      : `<span class="plate">${plateLabel}</span>`;
     return `<tr>
       ${thumb}
       <td>${plateCell}</td>
@@ -364,6 +1119,29 @@ function renderPlates(items) {
       <td class="num">${spd}</td>
       <td class="${motCls}">${mot}</td>
       <td class="muted">${fmtTime(p.time)}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderMakes(items) {
+  const el = document.getElementById('makes');
+  if (!items || !items.length) {
+    el.innerHTML = '<tr><td colspan="6" class="muted">No makes yet (MOT make cache filling as plates are read)…</td></tr>';
+    return;
+  }
+  el.innerHTML = items.map((m, i) => {
+    const avg = m.avg_mph != null ? Number(m.avg_mph).toFixed(1) : '—';
+    const mx = m.max_mph != null ? Number(m.max_mph).toFixed(1) : '—';
+    const plate = m.fastest_plate
+      ? `<span class="plate">${m.fastest_plate}</span>`
+      : '<span class="muted">—</span>';
+    return `<tr>
+      <td class="muted">${i + 1}</td>
+      <td>${m.make || '—'}</td>
+      <td class="num">${m.n ?? '—'}</td>
+      <td class="num">${avg}</td>
+      <td class="num">${mx}</td>
+      <td>${plate}</td>
     </tr>`;
   }).join('');
 }
@@ -407,10 +1185,15 @@ async function pollStats() {
     document.getElementById('o35').textContent = d.speed.over_35;
     document.getElementById('o40').textContent = d.speed.over_40;
     document.getElementById('o50').textContent = d.speed.over_50;
+    if (d.date) {
+      const card = document.getElementById('o50card');
+      if (card) card.href = '/over-50/' + d.date;
+    }
     fillTable(document.getElementById('dirs'), d.direction);
     fillTable(document.getElementById('types'), d.by_class);
+    renderMakes(d.top_makes);
     renderLatest(d.latest);
-    renderPlates(d.plates);
+    renderVehicles(d.vehicles);
     const m = d.mot || {};
     document.getElementById('motChecked').textContent = m.enabled ? (m.checked ?? 0) : '—';
     document.getElementById('motValid').textContent = m.enabled ? (m.valid ?? 0) : '—';
@@ -441,7 +1224,17 @@ pollStats();
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return INDEX_HTML
+    return PUBLIC_HTML
+
+
+@app.get("/trends", response_class=HTMLResponse)
+def trends():
+    return TRENDS_HTML
+
+
+@app.get("/detailed", response_class=HTMLResponse)
+def detailed():
+    return DETAILED_HTML
 
 
 @app.get("/vehicles")
@@ -449,17 +1242,405 @@ def vehicles(limit: int = 50):
     return JSONResponse({"vehicles": pipeline.vehlog.summaries(limit)})
 
 
+@app.get("/api/stats/public")
+def api_stats_public():
+    global _public_api_cache
+    now = time.time()
+    if _public_api_cache is not None and (now - _public_api_cache[0]) < PUBLIC_API_CACHE_S:
+        return JSONResponse(_public_api_cache[1])
+
+    stats = pipeline.vehlog.public_today_stats()
+    # Aggregates only — never include plates on the public summary.
+    stats["top_makes"] = [
+        {
+            "make": m["make"],
+            "n": m["n"],
+            "avg_mph": m["avg_mph"],
+            "max_mph": m["max_mph"],
+        }
+        for m in _top_makes(10)
+    ]
+    _public_api_cache = (now, stats)
+    return JSONResponse(stats)
+
+
+@app.get("/api/stats/overall")
+def api_stats_overall():
+    global _overall_api_cache
+    now = time.time()
+    if _overall_api_cache is not None and (now - _overall_api_cache[0]) < OVERALL_API_CACHE_S:
+        return JSONResponse(_overall_api_cache[1])
+
+    stats = pipeline.vehlog.overall_public_stats(
+        resolve_make=_make_resolve_factory(),
+        makes_min_n=10,
+        makes_limit=10,
+    )
+    _overall_api_cache = (now, stats)
+    return JSONResponse(stats)
+
+
 @app.get("/api/stats/today")
 def api_stats_today():
     stats = pipeline.vehlog.today_stats()
     stats["mot"] = pipeline.mot.today_stats()
-    stats["plates"] = pipeline.platelog.recent(5)
+    stats["vehicles"] = _recent_vehicles(5)
+    stats["top_makes"] = _top_makes(10)
     return JSONResponse(stats)
+
+
+_public_api_cache: tuple[float, dict] | None = None
+PUBLIC_API_CACHE_S = 5.0
+_overall_api_cache: tuple[float, dict] | None = None
+OVERALL_API_CACHE_S = 30.0
+
+
+def _make_resolve_factory():
+    """Per-request make resolver with plate-file cache keyed by YYYYMMDD."""
+    entries_cache: dict[str, dict] = {}
+
+    def resolve(v: dict):
+        plate = v.get("plate")
+        make = None
+        tid = v.get("track_id")
+        t_first, t_last = v.get("t_first"), v.get("t_last")
+        date_raw = None
+        raw_time = v.get("time")
+        if raw_time:
+            try:
+                date_raw = datetime.fromisoformat(str(raw_time)).strftime("%Y%m%d")
+            except ValueError:
+                date_raw = None
+        if date_raw is None:
+            date_raw = str(v.get("date_raw") or "").replace("-", "")
+            if len(date_raw) != 8:
+                date_raw = None
+
+        info = None
+        if date_raw and tid is not None and t_first is not None and t_last is not None:
+            if date_raw not in entries_cache:
+                entries_cache[date_raw] = pipeline.platelog.day_entries_by_track(date_raw)
+            info = pipeline.platelog.best_for_pass(
+                entries_cache[date_raw], int(tid), float(t_first), float(t_last)
+            )
+        if info:
+            plate = plate or info.get("plate")
+            make = info.get("make")
+        if plate and not make and pipeline.mot.enabled:
+            make = pipeline.mot.make_for(str(plate))
+        return make, plate
+
+    return resolve
+
+
+def _top_makes(limit: int = 10) -> list[dict]:
+    """Today's makes ranked by average pass speed (MOT make + vehlog speed)."""
+    now = datetime.now().astimezone()
+    date_raw = now.strftime("%Y%m%d")
+    # One plate-file read; match by track + time (track IDs reuse within a day).
+    entries_by_track = pipeline.platelog.day_entries_by_track(date_raw)
+
+    def resolve(v: dict):
+        plate = v.get("plate")
+        make = None
+        tid = v.get("track_id")
+        t_first, t_last = v.get("t_first"), v.get("t_last")
+        info = None
+        if tid is not None and t_first is not None and t_last is not None:
+            info = pipeline.platelog.best_for_pass(
+                entries_by_track, int(tid), float(t_first), float(t_last)
+            )
+        if info:
+            plate = plate or info.get("plate")
+            make = info.get("make")
+        if plate and not make and pipeline.mot.enabled:
+            make = pipeline.mot.make_for(str(plate))
+        return make, plate
+
+    return pipeline.vehlog.top_makes(date_raw, resolve, limit=limit, min_n=3)
+
+
+def _search_plate(raw: str, limit: int = 50) -> dict:
+    """Search plate OCR log + vehicle log; merge by track/day."""
+    from app.plate_ocr import normalize_plate
+
+    plate = normalize_plate(raw)
+    if not plate:
+        return {"plate": "", "query": raw, "count": 0, "events": []}
+
+    plate_hits = pipeline.platelog.search_plate(plate, limit=limit * 2)
+    veh_hits = pipeline.vehlog.search_plate(plate, limit=limit * 2)
+
+    veh_by_track: dict[tuple[str, int], dict] = {}
+    for v in veh_hits:
+        day = (v.get("date") or "").replace("-", "")
+        tid = v.get("track_id")
+        if len(day) == 8 and tid is not None:
+            veh_by_track[(day, int(tid))] = v
+
+    events: list[dict] = []
+    seen_veh: set[tuple[str, int]] = set()
+
+    for p in plate_hits:
+        day = (p.get("date") or "").replace("-", "")
+        tid = p.get("track_id")
+        veh = None
+        if len(day) == 8 and tid is not None:
+            key = (day, int(tid))
+            veh = veh_by_track.get(key)
+            if veh is None:
+                veh = pipeline.vehlog.pass_for_track(day, int(tid))
+            if veh:
+                seen_veh.add(key)
+        events.append(_merge_search_event(p, veh))
+
+    for key, v in veh_by_track.items():
+        if key not in seen_veh:
+            events.append(_merge_search_event(None, v))
+
+    events.sort(key=lambda e: e.get("time") or "", reverse=True)
+    return {
+        "plate": plate,
+        "query": raw,
+        "count": len(events),
+        "events": events[:limit],
+    }
+
+
+def _merge_search_event(plate_row: dict | None, veh_row: dict | None) -> dict:
+    p = plate_row or {}
+    v = veh_row or {}
+    plate_snap = p.get("snapshot")
+    veh_snap = v.get("snapshot")
+    return {
+        "time": p.get("time") or v.get("time"),
+        "date": p.get("date") or v.get("date"),
+        "track_id": p.get("track_id") if p.get("track_id") is not None else v.get("track_id"),
+        "cls": p.get("cls") or v.get("cls"),
+        "plate": p.get("plate") or v.get("plate"),
+        "ocr_mph": p.get("mph"),
+        "pass_mph": v.get("speed_mph_best"),
+        "pass_mph_median": v.get("speed_mph_median"),
+        "pass_mph_min": v.get("speed_mph_min"),
+        "pass_mph_max": v.get("speed_mph_max"),
+        "direction": v.get("direction"),
+        "y_m": p.get("y_m"),
+        "y_range_m": v.get("y_range_m"),
+        "make": p.get("make"),
+        "model": p.get("model"),
+        "colour": p.get("colour"),
+        "mot_status": p.get("mot_status"),
+        "mot_expiry": p.get("mot_expiry"),
+        "ocr_conf": p.get("ocr_conf"),
+        "plate_snapshot": plate_snap,
+        "vehicle_snapshot": veh_snap,
+        "has_plate_read": plate_row is not None,
+        "has_vehicle_pass": veh_row is not None,
+    }
+
+
+SEARCH_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plate search</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #101214; color: #e6e6e6; font-family: system-ui, sans-serif; }
+  header { padding: 14px 20px; border-bottom: 1px solid #222; display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; }
+  h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header a { color: #9aa4ad; text-decoration: none; font-size: 12px; }
+  main { max-width: 960px; margin: 0 auto; padding: 20px; }
+  form { display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; }
+  input[type=text] {
+    flex: 1; min-width: 200px; padding: 10px 12px; border-radius: 8px;
+    border: 1px solid #2a2d30; background: #181a1c; color: #e6e6e6;
+    font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 16px;
+    letter-spacing: .06em; text-transform: uppercase;
+  }
+  button {
+    padding: 10px 18px; border-radius: 8px; border: 1px solid #2a2d30;
+    background: #22262a; color: #e6e6e6; cursor: pointer; font-size: 14px;
+  }
+  button:hover { background: #2a2f34; }
+  .sub { color: #9aa4ad; font-size: 13px; margin-bottom: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #222; vertical-align: top; }
+  th { color: #9aa4ad; font-size: 11px; text-transform: uppercase; font-weight: 500; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .plate { font-family: ui-monospace, Menlo, Consolas, monospace; font-weight: 700; letter-spacing: .05em; }
+  .thumb { width: 88px; height: 58px; object-fit: cover; border-radius: 4px; border: 1px solid #2a2d30; }
+  .muted { color: #9aa4ad; }
+  .empty { padding: 24px; text-align: center; color: #9aa4ad; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Plate search</h1>
+  <a href="/detailed">detailed</a>
+  <a href="/">summary</a>
+  <a href="/logs">logs</a>
+</header>
+<main>
+  <form id="form">
+    <input type="text" id="q" name="q" placeholder="e.g. FY15COH" autocomplete="off" spellcheck="false">
+    <button type="submit">Search</button>
+  </form>
+  <div class="sub" id="summary">Enter a registration (spaces optional).</div>
+  <div id="results"></div>
+</main>
+<script>
+function fmtTime(iso) {
+  if (!iso) return '—';
+  return iso.replace('T', ' ').replace(/[+\\-]\\d\\d:\\d\\d$/, '');
+}
+
+function snapHref(name) {
+  if (!name) return '';
+  if (name.startsWith('veh_')) return '/vehicles/snapshot/' + encodeURIComponent(name);
+  return '/plates/snapshot/' + encodeURIComponent(name);
+}
+
+function render(events, plate) {
+  const el = document.getElementById('results');
+  if (!events || !events.length) {
+    el.innerHTML = '<div class="empty">No matches in plate or vehicle logs.</div>';
+    return;
+  }
+  el.innerHTML = `<table>
+    <thead><tr>
+      <th></th><th>When</th><th>Track</th><th>OCR mph</th><th>Pass mph</th>
+      <th>Make</th><th>MOT</th><th>Direction</th>
+    </tr></thead>
+    <tbody>${events.map(e => {
+      const thumb = e.plate_snapshot || e.vehicle_snapshot;
+      const href = snapHref(thumb);
+      const img = href
+        ? `<a href="${href}" target="_blank" rel="noopener"><img class="thumb" src="${href}" alt=""></a>`
+        : '<span class="muted">—</span>';
+      const pass = e.pass_mph != null ? Number(e.pass_mph).toFixed(1) : '—';
+      const ocr = e.ocr_mph != null ? Number(e.ocr_mph).toFixed(1) : '—';
+      const mot = e.mot_status || '—';
+      const flags = [];
+      if (!e.has_plate_read) flags.push('no OCR');
+      if (!e.has_vehicle_pass) flags.push('no pass log');
+      const note = flags.length ? `<div class="muted">${flags.join(' · ')}</div>` : '';
+      return `<tr>
+        <td>${img}</td>
+        <td>${fmtTime(e.time)}${note}</td>
+        <td>${e.cls || 'car'} #${e.track_id ?? '—'}</td>
+        <td class="num">${ocr}</td>
+        <td class="num">${pass}</td>
+        <td>${e.make || '—'}</td>
+        <td>${mot}</td>
+        <td>${e.direction || '—'}</td>
+      </tr>`;
+    }).join('')}</tbody>
+  </table>`;
+}
+
+async function runSearch(q) {
+  const summary = document.getElementById('summary');
+  if (!q || !q.trim()) {
+    summary.textContent = 'Enter a registration (spaces optional).';
+    document.getElementById('results').innerHTML = '';
+    return;
+  }
+  summary.textContent = 'Searching…';
+  try {
+    const r = await fetch('/api/search?q=' + encodeURIComponent(q.trim()));
+    const d = await r.json();
+    if (!r.ok) {
+      summary.textContent = d.error || 'Search failed';
+      return;
+    }
+    summary.innerHTML = `<span class="plate">${d.plate || q}</span> · ${d.count} hit(s)`;
+    render(d.events, d.plate);
+  } catch (e) {
+    summary.textContent = 'Search failed';
+  }
+}
+
+document.getElementById('form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const q = document.getElementById('q').value;
+  const url = new URL(window.location.href);
+  url.searchParams.set('q', q);
+  history.replaceState(null, '', url);
+  runSearch(q);
+});
+
+const params = new URLSearchParams(window.location.search);
+const initial = params.get('q') || '';
+if (initial) {
+  document.getElementById('q').value = initial;
+  runSearch(initial);
+}
+</script>
+</body>
+</html>"""
+
+
+@app.get("/search", response_class=HTMLResponse)
+def search_page():
+    return SEARCH_HTML
+
+
+@app.get("/api/search")
+def api_search(q: str = "", limit: int = 50):
+    q = (q or "").strip()
+    if not q:
+        return JSONResponse({"error": "missing query"}, status_code=400)
+    if limit < 1 or limit > 200:
+        limit = 50
+    return JSONResponse(_search_plate(q, limit=limit))
+
+
+def _recent_vehicles(limit: int = 5) -> list[dict]:
+    """Last finished vehicles for the dashboard (plate optional)."""
+    now = datetime.now().astimezone()
+    date_raw = now.strftime("%Y%m%d")
+    vehicles = pipeline.vehlog.day_vehicles(date_raw) or []
+    out: list[dict] = []
+    for v in vehicles[:limit]:
+        tid = v.get("track_id")
+        t_first = v.get("t_first")
+        t_last = v.get("t_last")
+        plate_info = None
+        if tid is not None and t_first is not None and t_last is not None:
+            try:
+                plate_info = pipeline.platelog.for_pass(
+                    int(tid), float(t_first), float(t_last),
+                )
+            except Exception:
+                plate_info = None
+        mph = v.get("speed_mph_best")
+        if mph is None:
+            mph = v.get("speed_mph_median")
+        snap = v.get("snapshot")
+        if not snap and plate_info:
+            snap = plate_info.get("snapshot")
+        if not snap:
+            snap = v.get("plate_snapshot")
+        out.append({
+            "time": v.get("time"),
+            "track_id": tid,
+            "cls": v.get("cls"),
+            "plate": (plate_info or {}).get("plate"),
+            "mph": round(float(mph), 1) if mph is not None else None,
+            "mot_status": (plate_info or {}).get("mot_status"),
+            "mot_expiry": (plate_info or {}).get("mot_expiry"),
+            "snapshot": snap,
+            "direction": v.get("direction"),
+        })
+    return out
 
 
 @app.get("/api/plates/recent")
 def api_plates_recent(limit: int = 5):
-    return JSONResponse({"plates": pipeline.platelog.recent(limit)})
+    return JSONResponse({"plates": pipeline.platelog.recent(limit), "vehicles": _recent_vehicles(limit)})
 
 
 @app.get("/plates/snapshot/{name}")
@@ -896,560 +2077,179 @@ load().catch(e => {
 </html>"""
 
 
-CALIBRATION_HTML = """<!doctype html>
+OVER50_INDEX_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Calibration marks</title>
+<title>Over 50 mph</title>
 <style>
   :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
   body { margin: 0; background: #101214; color: #e6e6e6;
-         font-family: system-ui, sans-serif; height: 100vh;
-         display: flex; flex-direction: column; overflow: hidden; }
-  header { padding: 10px 16px; border-bottom: 1px solid #222;
-           display: flex; justify-content: space-between; align-items: center;
-           gap: 12px; flex-wrap: wrap; flex-shrink: 0; }
-  h1 { font-size: 16px; margin: 0; font-weight: 600; }
-  nav { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
-  nav a { color: #9aa4ad; text-decoration: none; font-size: 12px; }
-  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
-             padding: 8px 16px; border-bottom: 1px solid #222; flex-shrink: 0;
-             background: #141618; }
-  button, .btn {
-    appearance: none; border: 1px solid #2a2d30; background: #1c1f22;
-    color: #e6e6e6; border-radius: 6px; padding: 6px 11px; font-size: 12px;
-    cursor: pointer; }
-  button:hover { border-color: #4a5056; }
-  button:disabled { opacity: .4; cursor: default; }
-  button.active { background: #2a3a28; border-color: #4a8a50; color: #9fef9f; }
-  button.primary { background: #2a4060; border-color: #4a70a0; }
-  button.danger { background: #3a2020; border-color: #704040; }
-  #status { font-size: 12px; color: #9aa4ad; margin-left: auto; }
-  .main { flex: 1; display: flex; min-height: 0; }
-  .stage-wrap { flex: 1; min-width: 0; position: relative; background: #0a0b0c;
-                overflow: hidden; cursor: crosshair; }
-  .stage-wrap.erase { cursor: cell; }
-  .stage-wrap.panning { cursor: grabbing; }
-  canvas { display: block; width: 100%; height: 100%; }
-  .side { width: 280px; flex-shrink: 0; border-left: 1px solid #222;
-          padding: 14px 16px; overflow-y: auto; background: #141618; }
-  .side h2 { font-size: 12px; color: #9aa4ad; text-transform: uppercase;
-             letter-spacing: .04em; margin: 0 0 10px; font-weight: 500; }
-  .hint { font-size: 12px; color: #9aa4ad; line-height: 1.45; margin: 0 0 14px; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 16px; }
-  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid #222; }
-  th { color: #9aa4ad; font-size: 11px; font-weight: 500; }
-  td.num { text-align: right; font-variant-numeric: tabular-nums;
-           font-family: ui-monospace, Menlo, Consolas, monospace; }
-  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
-            margin-right: 6px; vertical-align: middle; }
-  .empty { color: #9aa4ad; font-size: 12px; }
-  input.meters {
-    width: 72px; background: #0f1113; border: 1px solid #2a2d30; color: #e6e6e6;
-    border-radius: 4px; padding: 4px 6px; font-size: 13px;
-    font-variant-numeric: tabular-nums;
-    font-family: ui-monospace, Menlo, Consolas, monospace; text-align: right;
-  }
-  input.meters:focus { outline: none; border-color: #4a70a0; }
-  input.meters:disabled { opacity: .55; }
-  td.at { color: #9aa4ad; font-size: 11px; }
-  @media (max-width: 800px) {
-    .main { flex-direction: column; }
-    .side { width: 100%; border-left: none; border-top: 1px solid #222; max-height: 40vh; }
-  }
+         font-family: system-ui, sans-serif; min-height: 100vh; }
+  header { padding: 14px 20px; display: flex; justify-content: space-between;
+           align-items: baseline; border-bottom: 1px solid #222; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  a { color: #9aa4ad; text-decoration: none; }
+  a:hover { color: #e6e6e6; }
+  main { padding: 20px; max-width: 720px; margin: 0 auto; }
+  .sub { color: #9aa4ad; font-size: 13px; margin: 0 0 16px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #222; }
+  th { color: #9aa4ad; font-size: 12px; font-weight: 500; text-transform: uppercase; }
+  td.num { font-variant-numeric: tabular-nums; text-align: right; }
+  tr:hover td { background: #181a1c; }
+  .empty { color: #9aa4ad; padding: 40px 0; text-align: center; }
+  .hot { color: #f07070; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Calibration marks</h1>
-  <nav>
-    <a href="/">live</a>
+  <h1>Over 50 mph</h1>
+  <div style="display:flex;gap:14px">
     <a href="/cars-with-issues">Cars with issues</a>
-    <a href="/logs">vehicle logs</a>
-  </nav>
-</header>
-<div class="toolbar">
-  <button type="button" id="btnRefresh">Refresh image</button>
-  <button type="button" id="btnZoomIn">Zoom +</button>
-  <button type="button" id="btnZoomOut">Zoom −</button>
-  <button type="button" id="btnFit">Fit</button>
-  <button type="button" id="btnUndo">Undo</button>
-  <button type="button" id="btnErase">Erase</button>
-  <button type="button" id="btnClear" class="danger">Clear</button>
-  <button type="button" id="btnSave" class="primary">Save</button>
-  <span id="status">Loading…</span>
-</div>
-<div class="main">
-  <div class="stage-wrap" id="stage">
-    <canvas id="cv"></canvas>
+    <a href="/">live stream</a>
   </div>
-  <aside class="side">
-    <h2>Points</h2>
-    <p class="hint">Click to place up to 4 dots. Scroll to zoom; drag / middle-click to pan.
-      Enter real-world length (metres, decimals OK) for each segment. P1 is at 0&nbsp;m;
-      later points sit at the running sum of those segments.</p>
-    <div id="pointsBox"><div class="empty">No points yet.</div></div>
-    <h2>Segments</h2>
-    <div id="distBox"><div class="empty">Need at least 2 points.</div></div>
-  </aside>
-</div>
+</header>
+<main>
+  <p class="sub">Days with vehicles whose best estimated speed was over 50&nbsp;mph.</p>
+  <table>
+    <thead><tr><th>Date</th><th class="num">Vehicles</th></tr></thead>
+    <tbody id="days"></tbody>
+  </table>
+  <div id="empty" class="empty" hidden>No over-50 mph passes logged yet.</div>
+</main>
 <script>
-const FULL_W = 2560, FULL_H = 1920;
-const MAX_PTS = 4;
-const COLORS = ['#ffa500', '#3cdc78', '#00b4ff', '#c850ff'];
-
-const stage = document.getElementById('stage');
-const canvas = document.getElementById('cv');
-const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-const btnErase = document.getElementById('btnErase');
-
-let img = null;
-let points = [];
-let eraseMode = false;
-let scale = 1;
-let offsetX = 0, offsetY = 0;
-let dragging = false;
-let dragStart = null;
-let spaceDown = false;
-let dirty = false;
-
-function setStatus(t) { statusEl.textContent = t; }
-
-function authFetch(url, opts = {}) {
-  return fetch(url, Object.assign({credentials: 'same-origin'}, opts));
-}
-
-function resizeCanvas() {
-  const r = stage.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.max(1, Math.floor(r.width * dpr));
-  canvas.height = Math.max(1, Math.floor(r.height * dpr));
-  canvas.style.width = r.width + 'px';
-  canvas.style.height = r.height + 'px';
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  draw();
-}
-
-function fitToView() {
-  if (!img) return;
-  const r = stage.getBoundingClientRect();
-  const pad = 12;
-  const sx = (r.width - pad * 2) / img.width;
-  const sy = (r.height - pad * 2) / img.height;
-  scale = Math.min(sx, sy);
-  offsetX = (r.width - img.width * scale) / 2;
-  offsetY = (r.height - img.height * scale) / 2;
-  draw();
-}
-
-function screenToImage(sx, sy) {
-  return {
-    x: (sx - offsetX) / scale,
-    y: (sy - offsetY) / scale,
-  };
-}
-
-function clampPoint(x, y) {
-  return {
-    x: Math.max(0, Math.min(FULL_W - 1, Math.round(x))),
-    y: Math.max(0, Math.min(FULL_H - 1, Math.round(y))),
-  };
-}
-
-function draw() {
-  const r = stage.getBoundingClientRect();
-  ctx.clearRect(0, 0, r.width, r.height);
-  ctx.fillStyle = '#0a0b0c';
-  ctx.fillRect(0, 0, r.width, r.height);
-  if (!img) return;
-
-  ctx.save();
-  ctx.translate(offsetX, offsetY);
-  ctx.scale(scale, scale);
-  ctx.imageSmoothingEnabled = scale < 2;
-  ctx.drawImage(img, 0, 0);
-
-  for (let i = 0; i < points.length - 1; i++) {
-    const a = points[i], b = points[i + 1];
-    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-    ctx.lineWidth = 2 / scale;
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(b.x, b.y);
-    ctx.stroke();
-  }
-
-  points.forEach((p, i) => {
-    const color = COLORS[i % COLORS.length];
-    const rDot = Math.max(6, 10 / scale);
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, rDot, 0, Math.PI * 2);
-    ctx.fillStyle = color;
-    ctx.fill();
-    ctx.lineWidth = Math.max(1.5, 2 / scale);
-    ctx.strokeStyle = '#fff';
-    ctx.stroke();
-    ctx.fillStyle = color;
-    ctx.font = `bold ${Math.max(12, 16 / scale)}px system-ui,sans-serif`;
-    ctx.fillText(p.label || ('P' + (i + 1)), p.x + rDot + 4, p.y - 4);
-  });
-  ctx.restore();
-  renderSide();
-}
-
-function dist(a, b) {
-  const dx = a.x - b.x, dy = a.y - b.y;
-  return Math.hypot(dx, dy);
-}
-
-function segmentM(i) {
-  if (i <= 0) return 0;
-  const v = Number(points[i].segment_m);
-  return Number.isFinite(v) ? v : 0;
-}
-
-function cumulativeM(i) {
-  let s = 0;
-  for (let j = 1; j <= i; j++) s += segmentM(j);
-  return s;
-}
-
-function fmtM(v) {
-  if (!Number.isFinite(v)) return '—';
-  const t = Math.round(v * 1000) / 1000;
-  return String(t);
-}
-
-function onSegmentInput(i, raw) {
-  const v = parseFloat(String(raw).replace(',', '.'));
-  if (!Number.isFinite(v) || v < 0) return;
-  points[i].segment_m = v;
-  dirty = true;
-  // refresh cumulative column without rebuilding inputs (keeps focus)
-  const els = document.querySelectorAll('[data-cum]');
-  els.forEach(el => {
-    const idx = Number(el.getAttribute('data-cum'));
-    el.textContent = fmtM(cumulativeM(idx)) + ' m';
-  });
-  setStatus('Unsaved metre edit');
-}
-
-function renderSide() {
-  const box = document.getElementById('pointsBox');
-  const dbox = document.getElementById('distBox');
-  if (!points.length) {
-    box.innerHTML = '<div class="empty">No points yet.</div>';
-  } else {
-    box.innerHTML =
-      '<table><thead><tr><th>#</th><th>X</th><th>Y</th><th>At</th></tr></thead><tbody>' +
-      points.map((p, i) =>
-        '<tr><td><span class="swatch" style="background:' + COLORS[i] + '"></span>' +
-        (p.label || ('P' + (i + 1))) +
-        '</td><td class="num">' + p.x + '</td><td class="num">' + p.y +
-        '</td><td class="num at" data-cum="' + i + '">' + fmtM(cumulativeM(i)) +
-        ' m</td></tr>'
-      ).join('') + '</tbody></table>';
-  }
-  if (points.length < 2) {
-    dbox.innerHTML = '<div class="empty">Need at least 2 points to set segment metres.</div>';
-  } else {
-    const rows = [];
-    for (let i = 0; i < points.length - 1; i++) {
-      const next = i + 1;
-      const px = dist(points[i], points[next]);
-      const val = points[next].segment_m;
-      const shown = (val === '' || val == null || Number.isNaN(Number(val)))
-        ? ''
-        : String(val);
-      rows.push(
-        '<tr><td>' + (points[i].label || ('P' + (i + 1))) + ' → ' +
-        (points[next].label || ('P' + (next + 1))) +
-        '<div class="at">' + px.toFixed(1) + ' px</div></td>' +
-        '<td class="num"><input class="meters" type="number" min="0" step="0.1" ' +
-        'inputmode="decimal" data-seg="' + next + '" value="' + shown +
-        '" title="Metres from previous point"> m</td></tr>'
-      );
-    }
-    dbox.innerHTML =
-      '<table><thead><tr><th>Segment</th><th>Metres</th></tr></thead><tbody>' +
-      rows.join('') + '</tbody></table>' +
-      '<p class="hint" style="margin-top:10px">P1 = 0 m. Each field is the length of that hop; ' +
-      '“At” above is the cumulative chain distance.</p>';
-    dbox.querySelectorAll('input.meters').forEach(inp => {
-      inp.addEventListener('input', () => {
-        onSegmentInput(Number(inp.getAttribute('data-seg')), inp.value);
-      });
-      inp.addEventListener('change', () => {
-        const i = Number(inp.getAttribute('data-seg'));
-        const v = parseFloat(String(inp.value).replace(',', '.'));
-        if (!Number.isFinite(v) || v < 0) {
-          inp.value = points[i].segment_m != null ? String(points[i].segment_m) : '';
-          return;
-        }
-        points[i].segment_m = Math.round(v * 1000) / 1000;
-        inp.value = String(points[i].segment_m);
-        dirty = true;
-        renderSide();
-        setStatus('Segment metres set');
-      });
-    });
-  }
-  document.getElementById('btnUndo').disabled = !points.length;
-  document.getElementById('btnClear').disabled = !points.length;
-  document.getElementById('btnSave').disabled = !dirty && points.length === 0;
-}
-
-function localPos(e) {
-  const r = canvas.getBoundingClientRect();
-  return { x: e.clientX - r.left, y: e.clientY - r.top };
-}
-
-function nearestPointIndex(ix, iy, maxDistPx) {
-  let best = -1, bestD = maxDistPx;
-  for (let i = 0; i < points.length; i++) {
-    const d = Math.hypot(points[i].x - ix, points[i].y - iy);
-    if (d < bestD) { bestD = d; best = i; }
-  }
-  return best;
-}
-
-stage.addEventListener('pointerdown', e => {
-  if (e.button === 1 || e.button === 2 || spaceDown || e.altKey) {
-    dragging = true;
-    stage.classList.add('panning');
-    dragStart = { x: e.clientX, y: e.clientY, ox: offsetX, oy: offsetY };
-    stage.setPointerCapture(e.pointerId);
-    e.preventDefault();
-    return;
-  }
-  if (e.button !== 0 || !img) return;
-  const p = localPos(e);
-  const im = screenToImage(p.x, p.y);
-  if (im.x < 0 || im.y < 0 || im.x >= img.width || im.y >= img.height) return;
-
-  if (eraseMode) {
-    const hit = nearestPointIndex(im.x, im.y, 24 / scale);
-    if (hit >= 0) {
-      points.splice(hit, 1);
-      points.forEach((pt, i) => {
-        pt.label = 'P' + (i + 1);
-        if (i === 0) pt.segment_m = 0;
-      });
-      dirty = true;
-      draw();
-      setStatus('Removed point · ' + points.length + '/' + MAX_PTS);
-    }
-    return;
-  }
-
-  if (points.length >= MAX_PTS) {
-    setStatus('Already have ' + MAX_PTS + ' points — undo or erase first');
-    return;
-  }
-  const c = clampPoint(
-    im.x * (FULL_W / img.width),
-    im.y * (FULL_H / img.height)
-  );
-  // Prefer storing in snapshot pixel space if image is already full-res
-  const store = img.width === FULL_W && img.height === FULL_H
-    ? clampPoint(im.x, im.y)
-    : c;
-  points.push({
-    label: 'P' + (points.length + 1),
-    x: store.x,
-    y: store.y,
-    segment_m: points.length === 0 ? 0 : null,
-  });
-  dirty = true;
-  draw();
-  setStatus('Placed ' + points[points.length - 1].label + ' · ' + points.length + '/' + MAX_PTS);
-});
-
-stage.addEventListener('pointermove', e => {
-  if (!dragging || !dragStart) return;
-  offsetX = dragStart.ox + (e.clientX - dragStart.x);
-  offsetY = dragStart.oy + (e.clientY - dragStart.y);
-  draw();
-});
-
-stage.addEventListener('pointerup', e => {
-  if (dragging) {
-    dragging = false;
-    dragStart = null;
-    stage.classList.remove('panning');
-    try { stage.releasePointerCapture(e.pointerId); } catch (_) {}
-  }
-});
-
-stage.addEventListener('contextmenu', e => e.preventDefault());
-
-stage.addEventListener('wheel', e => {
-  if (!img) return;
-  e.preventDefault();
-  const p = localPos(e);
-  const before = screenToImage(p.x, p.y);
-  const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-  scale = Math.max(0.05, Math.min(20, scale * factor));
-  offsetX = p.x - before.x * scale;
-  offsetY = p.y - before.y * scale;
-  draw();
-}, { passive: false });
-
-window.addEventListener('keydown', e => {
-  if (e.code === 'Space') { spaceDown = true; e.preventDefault(); }
-  if (e.key === 'e' || e.key === 'E') toggleErase();
-});
-window.addEventListener('keyup', e => {
-  if (e.code === 'Space') spaceDown = false;
-});
-
-function toggleErase() {
-  eraseMode = !eraseMode;
-  btnErase.classList.toggle('active', eraseMode);
-  stage.classList.toggle('erase', eraseMode);
-  setStatus(eraseMode ? 'Erase mode — click a dot' : 'Place mode');
-}
-
-document.getElementById('btnErase').onclick = toggleErase;
-document.getElementById('btnZoomIn').onclick = () => {
-  const r = stage.getBoundingClientRect();
-  const cx = r.width / 2, cy = r.height / 2;
-  const before = screenToImage(cx, cy);
-  scale = Math.min(20, scale * 1.25);
-  offsetX = cx - before.x * scale;
-  offsetY = cy - before.y * scale;
-  draw();
-};
-document.getElementById('btnZoomOut').onclick = () => {
-  const r = stage.getBoundingClientRect();
-  const cx = r.width / 2, cy = r.height / 2;
-  const before = screenToImage(cx, cy);
-  scale = Math.max(0.05, scale / 1.25);
-  offsetX = cx - before.x * scale;
-  offsetY = cy - before.y * scale;
-  draw();
-};
-document.getElementById('btnFit').onclick = fitToView;
-document.getElementById('btnUndo').onclick = () => {
-  if (!points.length) return;
-  points.pop();
-  dirty = true;
-  draw();
-  setStatus('Undo · ' + points.length + '/' + MAX_PTS);
-};
-document.getElementById('btnClear').onclick = () => {
-  if (!points.length) return;
-  if (!confirm('Clear all points?')) return;
-  points = [];
-  dirty = true;
-  draw();
-  setStatus('Cleared');
-};
-document.getElementById('btnRefresh').onclick = () => loadSnapshot(true);
-document.getElementById('btnSave').onclick = saveMarks;
-
-async function loadSnapshot(force) {
-  setStatus('Loading snapshot…');
-  const url = '/api/calibration/snapshot' + (force ? ('?t=' + Date.now()) : '');
-  const r = await authFetch(url);
-  if (!r.ok) throw new Error('snapshot HTTP ' + r.status);
-  const blob = await r.blob();
-  const bitmap = await createImageBitmap(blob);
-  img = bitmap;
-  if (img.width !== FULL_W || img.height !== FULL_H) {
-    setStatus('Warning: snapshot is ' + img.width + '×' + img.height +
-      ' (expected ' + FULL_W + '×' + FULL_H + ')');
-  } else {
-    setStatus('Snapshot ' + img.width + '×' + img.height);
-  }
-  fitToView();
-}
-
-async function loadMarks() {
-  const r = await authFetch('/api/calibration/marks');
-  if (!r.ok) throw new Error('marks HTTP ' + r.status);
+async function load() {
+  const r = await fetch('/api/over-50');
   const data = await r.json();
-  points = (data.points || []).slice(0, MAX_PTS).map((p, i) => {
-    let seg = p.segment_m;
-    if (seg == null && p.meters != null && i > 0) {
-      // legacy/absolute: derive segment from cumulative metres
-      const prev = i === 1 ? 0 : Number((data.points[i - 1] || {}).meters) || 0;
-      seg = Number(p.meters) - prev;
-    }
-    if (i === 0) seg = 0;
-    else if (seg == null || seg === '') seg = null;
-    else {
-      seg = Number(seg);
-      if (!Number.isFinite(seg) || seg < 0) seg = null;
-    }
-    return {
-      label: p.label || ('P' + (i + 1)),
-      x: Math.round(Number(p.x)),
-      y: Math.round(Number(p.y)),
-      segment_m: seg,
-    };
-  });
-  dirty = false;
-  draw();
-}
-
-async function saveMarks() {
-  setStatus('Saving…');
-  for (let i = 1; i < points.length; i++) {
-    const v = Number(points[i].segment_m);
-    if (!Number.isFinite(v) || v < 0) {
-      setStatus('Set metres for every segment before saving');
-      return;
-    }
-  }
-  let cum = 0;
-  const body = {
-    frame_size: [FULL_W, FULL_H],
-    points: points.map((p, i) => {
-      const segment_m = i === 0 ? 0 : Math.round(Number(p.segment_m) * 1000) / 1000;
-      cum += segment_m;
-      return {
-        label: p.label || ('P' + (i + 1)),
-        x: p.x,
-        y: p.y,
-        segment_m,
-        meters: Math.round(cum * 1000) / 1000,
-      };
-    }),
-  };
-  const r = await authFetch('/api/calibration/marks', {
-    method: 'PUT',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) {
-    const t = await r.text();
-    setStatus('Save failed: ' + t);
+  const tbody = document.getElementById('days');
+  if (!data.days.length) {
+    document.getElementById('empty').hidden = false;
     return;
   }
-  dirty = false;
-  setStatus('Saved — check live feed for overlay dots');
-  draw();
+  tbody.innerHTML = data.days.map(d =>
+    `<tr><td><a href="/over-50/${d.date}">${d.date}</a></td>` +
+    `<td class="num hot">${d.count}</td></tr>`
+  ).join('');
 }
-
-window.addEventListener('resize', resizeCanvas);
-resizeCanvas();
-Promise.all([loadSnapshot(false), loadMarks()])
-  .then(() => setStatus(points.length
-    ? ('Loaded ' + points.length + ' mark(s)')
-    : 'Ready — click to place marks'))
-  .catch(e => setStatus('Failed: ' + e));
+load();
 </script>
 </body>
 </html>"""
 
 
+OVER50_DAY_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Over 50 mph</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #101214; color: #e6e6e6;
+         font-family: system-ui, sans-serif; min-height: 100vh; }
+  header { padding: 14px 20px; display: flex; justify-content: space-between;
+           align-items: baseline; border-bottom: 1px solid #222; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  .meta { font-size: 13px; color: #9aa4ad; }
+  a { color: #9aa4ad; text-decoration: none; }
+  a:hover { color: #e6e6e6; }
+  main { padding: 16px; max-width: 1100px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+  .tile { background: #181a1c; border-radius: 8px; overflow: hidden;
+          border: 1px solid #2a2d30; display: block; color: inherit; }
+  .tile:hover { border-color: #f07070; }
+  .tile img { display: block; width: 100%; aspect-ratio: 4/3; object-fit: cover;
+              background: #0c0d0e; }
+  .tile .cap { padding: 8px 10px; font-size: 12px; line-height: 1.4; }
+  .plate { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+           font-weight: 700; letter-spacing: .04em; font-size: 15px; }
+  .mph { color: #f07070; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .muted { color: #9aa4ad; }
+  .badge { display: inline-block; margin-top: 4px; padding: 2px 7px; border-radius: 4px;
+           background: #3a2020; border: 1px solid #704040; color: #f0a0a0; font-size: 11px; }
+  .empty { color: #9aa4ad; padding: 40px 0; text-align: center; }
+  .ph { aspect-ratio: 4/3; background: #0c0d0e; display: flex; align-items: center;
+        justify-content: center; color: #555; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Over 50 mph &mdash; <span id="dateLabel"></span></h1>
+    <div class="meta" id="meta"></div>
+  </div>
+  <a href="/over-50">&larr; all days</a>
+</header>
+<main id="list"><div class="empty">Loading&hellip;</div></main>
+<script>
+const day = location.pathname.split('/').pop();
+document.getElementById('dateLabel').textContent = day;
+document.title = 'Over 50 mph — ' + day;
+function fmtTime(iso) {
+  if (!iso) return '—';
+  return iso.replace('T', ' ').replace(/[+\\-]\\d\\d:\\d\\d$/, '');
+}
+async function load() {
+  const r = await fetch('/api/over-50/' + day);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const data = await r.json();
+  document.getElementById('meta').textContent =
+    data.count + ' vehicle' + (data.count === 1 ? '' : 's') + ' over 50 mph';
+  if (!data.vehicles.length) {
+    document.getElementById('list').innerHTML =
+      '<div class="empty">No vehicles over 50 mph this day.</div>';
+    return;
+  }
+  document.getElementById('list').innerHTML =
+    '<div class="grid">' + data.vehicles.map(v => {
+      const snap = v.snapshot || v.plate_snapshot;
+      const thumb = v.snapshot
+        ? '/vehicles/thumb/' + encodeURIComponent(v.snapshot)
+        : (v.plate_snapshot
+          ? '/plates/snapshot/' + encodeURIComponent(v.plate_snapshot)
+          : null);
+      const full = snap
+        ? (v.snapshot
+          ? '/vehicles/snapshot/' + encodeURIComponent(v.snapshot)
+          : '/plates/snapshot/' + encodeURIComponent(v.plate_snapshot))
+        : null;
+      const img = thumb
+        ? `<img src="${thumb}" alt="${v.plate || 'vehicle'}" loading="lazy">`
+        : '<div class="ph">no image</div>';
+      const times = v.over50_count != null
+        ? `<div class="badge">${v.over50_count}× over 50</div>`
+        : '';
+      const body =
+        `<div class="cap">` +
+        `<div class="plate">${v.plate || '—'}</div>` +
+        `<div class="mph">${v.speed_mph != null ? v.speed_mph : '—'} mph</div>` +
+        `<div class="muted">${v.cls || 'car'} #${v.track_id}` +
+        (v.direction ? ` · ${v.direction}` : '') + `</div>` +
+        `<div class="muted">${fmtTime(v.time)}</div>` +
+        times +
+        `</div>`;
+      return full
+        ? `<a class="tile" href="${full}" target="_blank" rel="noopener">${img}${body}</a>`
+        : `<div class="tile">${img}${body}</div>`;
+    }).join('') + '</div>';
+}
+load().catch(e => {
+  document.getElementById('list').innerHTML =
+    '<div class="empty">Failed to load: ' + e + '</div>';
+});
+</script>
+</body>
+</html>"""
+
+
+CALIBRATION_HTML_PATH = Path(__file__).with_name("calibration.html")
+
+
 @app.get("/calibration", response_class=HTMLResponse)
 def calibration_page():
-    return CALIBRATION_HTML
+    return HTMLResponse(CALIBRATION_HTML_PATH.read_text(encoding="utf-8"))
 
 
 @app.get("/api/calibration/snapshot")
@@ -1467,11 +2267,11 @@ def api_calibration_snapshot():
 def api_calibration_marks_get():
     path = pipeline.marks_path
     if not path.exists():
-        return JSONResponse({"frame_size": [2560, 1920], "points": []})
+        return JSONResponse({"frame_size": [2560, 1920], "lines": []})
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return JSONResponse({"frame_size": [2560, 1920], "points": []})
+        return JSONResponse({"frame_size": [2560, 1920], "lines": []})
     return JSONResponse(data)
 
 
@@ -1481,51 +2281,55 @@ async def api_calibration_marks_put(request: Request):
         data = await request.json()
     except Exception:
         return Response("invalid JSON", status_code=400)
-    pts = data.get("points")
-    if not isinstance(pts, list) or len(pts) > 4:
-        return Response("points must be a list of at most 4 items", status_code=400)
+    lines = data.get("lines")
+    if not isinstance(lines, list) or not (2 <= len(lines) <= 4):
+        return Response("lines must be a list of 2–4 cross-road lines", status_code=400)
     clean = []
     cum = 0.0
-    for i, p in enumerate(pts):
+    for i, line in enumerate(lines):
         try:
-            x = float(p["x"])
-            y = float(p["y"])
-        except (KeyError, TypeError, ValueError):
-            return Response(f"bad point at index {i}", status_code=400)
+            a = line["a"]
+            b = line["b"]
+            ax, ay = float(a[0]), float(a[1])
+            bx, by = float(b[0]), float(b[1])
+        except (KeyError, TypeError, ValueError, IndexError):
+            return Response(f"bad line endpoints at index {i}", status_code=400)
         if i == 0:
             segment_m = 0.0
-        elif "segment_m" in p:
+        elif "segment_m" in line:
             try:
-                segment_m = float(p["segment_m"])
+                segment_m = float(line["segment_m"])
             except (TypeError, ValueError):
-                return Response(f"bad segment_m for point {i+1}", status_code=400)
+                return Response(f"bad segment_m for line {i+1}", status_code=400)
             if segment_m < 0:
-                return Response(f"segment_m must be >= 0 for point {i+1}", status_code=400)
-        elif "meters" in p:
+                return Response(f"segment_m must be >= 0 for line {i+1}", status_code=400)
+        elif "meters" in line:
             try:
-                segment_m = float(p["meters"]) - cum
+                segment_m = float(line["meters"]) - cum
             except (TypeError, ValueError):
-                return Response(f"bad meters for point {i+1}", status_code=400)
+                return Response(f"bad meters for line {i+1}", status_code=400)
             if segment_m < 0:
-                return Response(f"meters not increasing at point {i+1}", status_code=400)
+                return Response(f"meters not increasing at line {i+1}", status_code=400)
         else:
-            return Response(f"segment_m required for point {i+1}", status_code=400)
+            return Response(f"segment_m required for line {i+1}", status_code=400)
         segment_m = round(float(segment_m), 3)
         cum = round(cum + segment_m, 3)
         clean.append({
-            "label": str(p.get("label") or f"P{i+1}")[:8],
-            "x": round(x, 1),
-            "y": round(y, 1),
+            "label": str(line.get("label") or f"P{i+1}")[:8],
+            "a": [round(ax, 1), round(ay, 1)],
+            "b": [round(bx, 1), round(by, 1)],
             "segment_m": segment_m,
             "meters": cum,
         })
     out = {
         "frame_size": [2560, 1920],
-        "points": clean,
+        "lines": clean,
         "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     path = pipeline.marks_path
-    path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(out, indent=2) + '\n', encoding="utf-8")
+    if pipeline.speed is not None:
+        pipeline.speed._ruler.reload(force=True)
     pipeline.detector._reload_marks(force=True)
     return JSONResponse(out)
 
@@ -1580,6 +2384,55 @@ def api_cars_with_issues_day(date: str):
         return Response(status_code=400)
     issues = pipeline.platelog.day_issues(raw)
     return JSONResponse({"date": date, "count": len(issues), "issues": issues})
+
+
+@app.get("/over-50", response_class=HTMLResponse)
+def over50_index():
+    return OVER50_INDEX_HTML
+
+
+@app.get("/over-50/{date}", response_class=HTMLResponse)
+def over50_day(date: str):
+    if len(date) != 10 or date[4] != "-" or date[7] != "-":
+        return Response("Use /over-50/YYYY-MM-DD", status_code=400)
+    return OVER50_DAY_HTML
+
+
+@app.get("/api/over-50")
+def api_over50():
+    return JSONResponse({"days": pipeline.vehlog.list_over_speed_days(min_mph=50.0)})
+
+
+@app.get("/api/over-50/{date}")
+def api_over50_day(date: str):
+    raw = date.replace("-", "")
+    if len(raw) != 8 or not raw.isdigit():
+        return Response(status_code=400)
+    vehicles = pipeline.vehlog.day_over_speed(raw, min_mph=50.0)
+    plate_map = pipeline.platelog.day_best_by_track(raw)
+    counts = pipeline.vehlog.over50_plate_counts(pipeline.platelog.day_best_by_track)
+    out = []
+    for v in vehicles:
+        row = dict(v)
+        tid = v.get("track_id")
+        plate = v.get("plate")
+        plate_snapshot = v.get("plate_snapshot")
+        if tid is not None:
+            info = plate_map.get(int(tid))
+            if info:
+                if not plate:
+                    plate = info.get("plate")
+                if not plate_snapshot:
+                    plate_snapshot = info.get("snapshot")
+        row["plate"] = plate
+        row["plate_snapshot"] = plate_snapshot
+        if plate:
+            key = str(plate).upper().replace(" ", "")
+            row["over50_count"] = counts.get(key, 1)
+        else:
+            row["over50_count"] = None
+        out.append(row)
+    return JSONResponse({"date": date, "count": len(out), "vehicles": out})
 
 
 @app.get("/health")

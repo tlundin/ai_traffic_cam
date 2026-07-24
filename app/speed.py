@@ -1,4 +1,11 @@
-"""Per-track speed from operator P1–P4 marks (d metres / dt)."""
+"""Per-track speed from operator P1–P4 marks.
+
+Pixel bottom-centre → metres along the P1–P4 chain, then:
+
+    mph = |Δmetres| / Δseconds × 2.2369363
+
+No blending, EMA, or direction scales.
+"""
 
 from __future__ import annotations
 
@@ -7,20 +14,19 @@ import time
 from collections import deque
 from pathlib import Path
 
-import numpy as np
-
 from app.marks_ruler import MarksRuler
 
 MPS_TO_MPH = 2.2369363
 
-MIN_SAMPLES = 4
-MIN_SPAN_S = 0.45
-WINDOW_S = 2.0
-RECENT_WINDOW_S = 0.5
+# Need at least this much time between the two samples used for Δm/Δt.
+MIN_DT_S = 0.25
+# Keep recent samples for this long.
+WINDOW_S = 1.0
 STALE_S = 3.0
-MIN_MOVE_M = 0.3
-MIN_RECENT_MOVE_M = 0.15
 MAX_MPH = 140.0
+# Drop a new point if the step from the previous exceeds this (~90 mph).
+# Far-away bbox jitter otherwise poisons the 1s window (e.g. 5 m in 0.05 s).
+MAX_STEP_MPS = 40.0
 
 
 class SpeedEstimator:
@@ -31,22 +37,15 @@ class SpeedEstimator:
         max_lateral_px: float = 160.0,
     ):
         lat = max_lateral_px
-        speed_scale = 1.0
-        approaching_scale = 0.82
         if calib_path and Path(calib_path).exists():
             with open(calib_path) as f:
                 calib = json.load(f)
             lat = float(calib.get("max_lateral_px", lat))
-            speed_scale = float(calib.get("speed_scale", speed_scale))
-            approaching_scale = float(calib.get("approaching_scale", approaching_scale))
 
         self._ruler = MarksRuler(marks_path, max_lateral_px=lat)
-        self._speed_scale = speed_scale
-        self._approaching_scale = approaching_scale
-
+        # Per track: deque of (t, y_m)
         self._tracks: dict[int, deque] = {}
         self._last_seen: dict[int, float] = {}
-        self._smoothed: dict[int, float] = {}
 
     @property
     def ready(self) -> bool:
@@ -63,20 +62,17 @@ class SpeedEstimator:
         self._ruler.reload()
         return self._ruler.snapshot_target_y
 
-    def _speed_y_band(self) -> tuple[float, float]:
+    @property
+    def zone_bounds(self) -> tuple[float, float]:
+        """Calibrated along-road range (P1..P4 metres)."""
         self._ruler.reload()
-        return self._ruler.speed_band
+        return self._ruler.y_min, self._ruler.y_max
 
-    def _fit_vy(self, points: list[tuple[float, float, float]]) -> float:
-        ts = np.array([p[0] for p in points], dtype=float)
-        ys = np.array([p[2] for p in points], dtype=float)
-        ts = ts - ts[0]
-        A = np.vstack([ts, np.ones_like(ts)]).T
-        return float(np.linalg.lstsq(A, ys, rcond=None)[0][0])
-
-    def _speed_points(self, hist: list[tuple[float, float, float]]) -> list[tuple[float, float, float]]:
-        y0, y1 = self._speed_y_band()
-        return [h for h in hist if y0 <= h[2] <= y1]
+    @property
+    def near_speed_band(self) -> tuple[float, float]:
+        """P1→P2 band preferred for speed (less far-field jitter)."""
+        self._ruler.reload()
+        return self._ruler.near_speed_band
 
     def update(
         self,
@@ -106,56 +102,40 @@ class SpeedEstimator:
         }
         if not loc["in_zone"] or loc["y_m"] is None:
             self._tracks.pop(track_id, None)
-            self._smoothed.pop(track_id, None)
             return obs
 
         y_m = float(loc["y_m"])
         hist = self._tracks.setdefault(track_id, deque())
-        hist.append((now, u, y_m))
+        if hist:
+            t_prev, y_prev = hist[-1]
+            dt_step = now - t_prev
+            if dt_step > 1e-4 and abs(y_m - y_prev) / dt_step > MAX_STEP_MPS:
+                # Impossible step — restart history on the new lock.
+                hist.clear()
+        hist.append((now, y_m))
         while hist and now - hist[0][0] > WINDOW_S:
             hist.popleft()
 
-        if len(hist) < MIN_SAMPLES or hist[-1][0] - hist[0][0] < MIN_SPAN_S:
+        if len(hist) < 2:
             return obs
 
-        speed_pts = self._speed_points(list(hist))
-        if len(speed_pts) < MIN_SAMPLES:
-            return obs
-        if speed_pts[-1][0] - speed_pts[0][0] < MIN_SPAN_S:
-            return obs
-
-        y_move = float(speed_pts[-1][2] - speed_pts[0][2])
-        if abs(y_move) < MIN_MOVE_M:
+        t0, y0 = hist[0]
+        t1, y1 = hist[-1]
+        dt = t1 - t0
+        if dt < MIN_DT_S:
             return obs
 
-        recent = [h for h in speed_pts if now - h[0] <= RECENT_WINDOW_S]
-        if len(recent) < max(3, MIN_SAMPLES // 2):
-            return obs
-        recent_move = float(recent[-1][2] - recent[0][2])
-        if abs(recent_move) < MIN_RECENT_MOVE_M:
-            self._smoothed.pop(track_id, None)
+        dy = y1 - y0
+        obs["vy_sign"] = 1 if dy > 0 else (-1 if dy < 0 else 0)
+        mph = abs(dy) / dt * MPS_TO_MPH
+        if mph < 1.0 or mph > MAX_MPH:
             return obs
 
-        vy_full = self._fit_vy(speed_pts)
-        vy_recent = self._fit_vy(recent)
-        vy = 0.55 * vy_full + 0.45 * vy_recent
-        obs["vy_sign"] = 1 if vy > 0 else -1
-
-        mph = abs(float(vy)) * MPS_TO_MPH * self._speed_scale
-        if vy < 0:
-            mph *= self._approaching_scale
-        if mph > MAX_MPH:
-            return obs
-
-        prev = self._smoothed.get(track_id)
-        mph_s = mph if prev is None else 0.35 * prev + 0.65 * mph
-        self._smoothed[track_id] = mph_s
-        obs["mph"] = float(mph_s)
+        obs["mph"] = float(mph)
         return obs
 
     def _evict(self, now: float) -> None:
         dead = [tid for tid, seen in self._last_seen.items() if now - seen > STALE_S]
         for tid in dead:
             self._tracks.pop(tid, None)
-            self._smoothed.pop(tid, None)
             self._last_seen.pop(tid, None)
